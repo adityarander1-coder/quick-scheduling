@@ -5245,11 +5245,28 @@ router.post('/shifts/bulk-publish-state', requireRole('owner', 'scheduler'), asy
        WHERE company_id = $1 AND date = ANY($2::date[]) AND user_id = ANY($3::uuid[]) AND published = $4${typeFilter}`,
       [companyId, dates, userIds, !published, ...typeParams]
     );
-    const { rowCount } = await query(
+    await query(
       `UPDATE shifts SET published = $1
        WHERE company_id = $2 AND date = ANY($3::date[]) AND user_id = ANY($4::uuid[])${typeFilter}`,
       [published, companyId, dates, userIds, ...typeParams]
     );
+    // Double-count fix (Deepika, 2026-11-28): one shift is ONE
+    // (user, date, type) pair, however many rows represent it —
+    // the stored row and its rotation occurrence are the same
+    // shift on the grid. The count is the distinct pairs
+    // actually flipped, never stored rows + rotation
+    // occurrences added together. flipRows is exactly the stored
+    // rows that flip (selected with published = !published);
+    // the rotation loop below adds only occurrences that flip.
+    const flippedPairs = new Set<string>();
+    const flippedByUser = new Map<string, Set<string>>();
+    const addFlip = (userId: string, date: string, shiftTypeId: string) => {
+      flippedPairs.add(`${userId}|${date}|${shiftTypeId}`);
+      const s = flippedByUser.get(userId) || new Set<string>();
+      s.add(`${date}|${shiftTypeId}`);
+      flippedByUser.set(userId, s);
+    };
+    for (const r of flipRows) addFlip(r.user_id, r.date, r.shiftTypeId);
     // Publishing the day publishes the opens with it (Deepika,
     // 2026-11-20): collect the (date, type) pairs this publish
     // actually flips, so their draft opens + closures can go with
@@ -5292,9 +5309,9 @@ router.post('/shifts/bulk-publish-state', requireRole('owner', 'scheduler'), asy
         generated, req.session.userId!
       ));
     }
-    // Rotation shifts: generate instances and upsert publish overrides
-    let rotCount = 0;
-    const rotFlips = new Map<string, number>();
+    // Rotation shifts: generate instances and upsert publish overrides.
+    // An occurrence that actually flips adds its pair to flippedPairs
+    // (above); one already in the target state adds nothing.
     const { rows: rotations } = await query(
       `SELECT id, cycle_days AS "cycleDays", start_date::text AS "startDate"
        FROM rotations WHERE company_id = $1 AND is_active = true`,
@@ -5338,10 +5355,9 @@ router.post('/shifts/bulk-publish-state', requireRole('owner', 'scheduler'), asy
             [companyId, rot.id, a.userId, dateStr, a.shiftTypeId, published]
           );
           if (wasPublished !== published) {
-            rotFlips.set(a.userId, (rotFlips.get(a.userId) || 0) + 1);
+            addFlip(a.userId, dateStr, a.shiftTypeId);
             if (published) publishPairs.add(`${dateStr}|${a.shiftTypeId}`);
           }
-          rotCount++;
         }
       }
     }
@@ -5366,7 +5382,7 @@ router.post('/shifts/bulk-publish-state', requireRole('owner', 'scheduler'), asy
     // The count is the true moved total: shifts flipped plus open
     // slots moved to draft by a type-wide unpublish. With no opens
     // moved the wording is byte-identical to before.
-    const shiftsMoved = (rowCount || 0) + rotCount;
+    const shiftsMoved = flippedPairs.size;
     const totalMoved = shiftsMoved + opensMoved;
     if (totalMoved > 0) {
       const sortedDates = [...dates].sort();
@@ -5382,23 +5398,30 @@ router.post('/shifts/bulk-publish-state', requireRole('owner', 'scheduler'), asy
         userIds,
       });
     }
-    res.json({ ok: true, updated: totalMoved, openSlotsMoved: opensMoved });
+    // `updated` is the assigned shifts flipped — the client reports
+    // it as assigned shifts and the preview's assignedWillMove
+    // counts the same pairs, so the two agree even when the call
+    // also moves opens (type-wide unpublish); opens ride separately
+    // in openSlotsMoved (and in the History total below).
+    res.json({ ok: true, updated: shiftsMoved, openSlotsMoved: opensMoved });
     // Notify per person about the flips (manual + rotation combined).
     {
       const perUser = new Map<string, { count: number; firstDate: string; lastDate: string; types: Set<string> }>();
       for (const r of flipRows) {
         const t = perUser.get(r.user_id) || { count: 0, firstDate: r.date, lastDate: r.date, types: new Set<string>() };
-        t.count++;
         if (r.shiftTypeId) t.types.add(r.shiftTypeId);
         if (r.date < t.firstDate) t.firstDate = r.date;
         if (r.date > t.lastDate) t.lastDate = r.date;
         perUser.set(r.user_id, t);
       }
-      for (const [uid, n] of rotFlips) {
+      for (const uid of flippedByUser.keys()) {
         const t = perUser.get(uid) || { count: 0, firstDate: dates[0], lastDate: dates[dates.length - 1], types: new Set<string>() };
-        t.count += n;
         perUser.set(uid, t);
       }
+      // Per-person count is the distinct pairs that person actually
+      // flipped — the same dedup as the headline number, so a
+      // notification never says 2 for 1 shift.
+      for (const [uid, t] of perUser) t.count = flippedByUser.get(uid)?.size || 0;
       const sortedDates = dates.slice().sort();
       for (const [uid, t] of perUser) {
         if (published) {
