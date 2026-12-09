@@ -112,10 +112,36 @@ app.use('/api/push', pushRouter);
 app.use('/api/credentials', credentialsRouter);
 app.use('/api/integrations', integrationsRouter);
 
-// GET / → /app.html when signed in, else the public landing page.
+// Public-page privacy switch (Deepika, 2026-12-08): while testing, anonymous
+// visitors see only the private-testing page. The full information page is
+// preserved outside public/ at preserved/landing-information-page.html so it
+// cannot be reached by guessing a static-file URL. To restore it later, set
+// PUBLIC_INFORMATION_PAGE=enabled in the service environment and restart or
+// redeploy; no file move or code change is needed.
+const publicInformationPageEnabled =
+  process.env.PUBLIC_INFORMATION_PAGE?.trim().toLowerCase() === 'enabled';
+
+function sendPublicPage(res: Response): void {
+  if (publicInformationPageEnabled) {
+    res.sendFile(path.resolve(__dirname, '..', 'preserved', 'landing-information-page.html'));
+    return;
+  }
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.sendFile(path.resolve(__dirname, '..', 'public', 'private-testing.html'));
+}
+
+// GET / → /app.html when signed in, else the private/public page above.
 app.get('/', (req: Request, res: Response) => {
   if (req.session?.userId) res.redirect('/app.html');
-  else res.sendFile(path.resolve(__dirname, '..', 'public', 'landing.html'));
+  else sendPublicPage(res);
+});
+
+// Direct landing links get the same treatment; in private mode a signed-in
+// user goes to the app instead of seeing the preserved information page.
+app.get('/landing.html', (req: Request, res: Response) => {
+  if (req.session?.userId && !publicInformationPageEnabled) res.redirect('/app.html');
+  else sendPublicPage(res);
 });
 
 // Guard logged-in pages server-side: anonymous visitors are bounced to /login.html.
