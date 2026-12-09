@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Quick Scheduling Representative</title>
+<style>
+  *{box-sizing:border-box} body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#eef4f5;color:#17323a}
+  .wrap{max-width:920px;margin:0 auto;padding:18px}
+  .card{background:#fff;border:1px solid #d7e3e6;border-radius:18px;box-shadow:0 8px 28px rgba(11,59,77,.12);overflow:hidden}
+  header{padding:22px;background:#0b3b4d;color:#fff;display:flex;justify-content:space-between;gap:16px;align-items:center}
+  h1{font-size:clamp(22px,5vw,30px);margin:0} .email{opacity:.85;margin-top:4px;overflow-wrap:anywhere}
+  main{padding:20px} .tabs{display:flex;gap:9px;flex-wrap:wrap;margin-bottom:18px}
+  button{font:inherit;cursor:pointer} button:disabled{opacity:.55;cursor:wait}
+  .tab{border:1px solid #cbdadd;border-radius:999px;padding:9px 14px;background:#fff;color:#17323a;font-weight:650}
+  .tab.active{border-color:#0e7c86;background:#0e7c86;color:#fff}
+  .logout{border:1px solid rgba(255,255,255,.5);background:transparent;color:#fff;border-radius:9px;padding:8px 12px;font-weight:650;white-space:nowrap}
+  .row{border:1px solid #d7e3e6;border-radius:14px;padding:16px;background:#f7fbfb;display:flex;justify-content:space-between;gap:16px;align-items:flex-start;margin-bottom:12px}
+  .meta{color:#607d85;font-size:14px;line-height:1.5;margin-top:5px;overflow-wrap:anywhere}
+  .actions{display:flex;gap:9px;flex-wrap:wrap;justify-content:flex-end}
+  .primary{border:0;border-radius:10px;padding:10px 15px;background:#0e7c86;color:#fff;font-weight:750}
+  .danger{border:1px solid #e5b4b4;border-radius:10px;padding:10px 15px;background:#fff;color:#991b1b;font-weight:700}
+  .secondary{border:1px solid #cbdadd;border-radius:10px;padding:10px 15px;background:#fff;color:#17323a;font-weight:650}
+  .badge{display:inline-block;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:750;vertical-align:2px}
+  .active-badge{background:#e6f7f0;color:#137f72}.deactivated-badge{background:#fef2f2;color:#991b1b}.pending-badge{background:#fff7e6;color:#8a5a00}
+  .group{margin-top:22px;padding-top:18px;border-top:1px solid #d7e3e6}
+  .notice{display:none;border-radius:11px;padding:12px 14px;margin-bottom:16px}.notice.show{display:block}
+  .notice.ok{background:#e6f7f0;color:#075e54}.notice.error{background:#fef2f2;color:#991b1b}
+  label{display:block;font-weight:650;margin:14px 0 6px} input{width:100%;padding:12px;border:1px solid #b9cdd1;border-radius:10px;font:inherit}
+  .hidden{display:none!important}.muted{color:#607d85;line-height:1.5}
+  @media(max-width:640px){.wrap{padding:10px}main{padding:16px}.row{flex-direction:column}.actions{justify-content:flex-start}header{align-items:flex-start}}
+</style>
+</head>
+<body>
+<div class="wrap"><div class="card">
+  <header>
+    <div><h1>Quick Scheduling Representative</h1><div class="email" id="rep-email">Loading…</div></div>
+    <button class="logout" id="logout" type="button">Log out</button>
+  </header>
+  <main>
+    <div class="notice" id="notice" role="status"></div>
+    <nav class="tabs" aria-label="Representative sections">
+      <button class="tab active" type="button" data-tab="approvals">Company approvals</button>
+      <button class="tab" type="button" data-tab="accounts">Company accounts</button>
+      <button class="tab" type="button" data-tab="password">Change password</button>
+    </nav>
+
+    <section id="panel-approvals">
+      <p class="muted">New companies waiting for a Quick Scheduling representative. They cannot sign in or use their workspace until approved.</p>
+      <div id="approvals-list"><p class="muted">Loading…</p></div>
+    </section>
+
+    <section id="panel-accounts" class="hidden">
+      <p class="muted">Deactivating a company immediately signs out its users and blocks sign-in and company access, while preserving all data. Branch companies are grouped under their institution.</p>
+      <div id="accounts-list"><p class="muted">Loading…</p></div>
+    </section>
+
+    <section id="panel-password" class="hidden">
+      <form id="password-form">
+        <label for="current-password">Current password</label>
+        <input id="current-password" type="password" autocomplete="current-password" required>
+        <label for="new-password">New password</label>
+        <input id="new-password" type="password" autocomplete="new-password" required>
+        <label for="confirm-password">Confirm new password</label>
+        <input id="confirm-password" type="password" autocomplete="new-password" required>
+        <p class="muted">At least 8 characters, including one capital letter, one number, and one special character. Changing it signs out your other representative sessions.</p>
+        <button class="primary" type="submit">Change password</button>
+      </form>
+    </section>
+  </main>
+</div></div>
+<script>
+(function(){
+  var notice=document.getElementById('notice');
+  function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+  function fmt(iso){if(!iso)return '';var d=new Date(iso);return isNaN(d.getTime())?'':d.toLocaleString(undefined,{month:'short',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit'});}
+  function show(message,ok){notice.textContent=message;notice.className='notice show '+(ok?'ok':'error');}
+  function api(url,options){
+    options=options||{};options.credentials='same-origin';options.headers=Object.assign({'Content-Type':'application/json'},options.headers||{});
+    return fetch(url,options).then(function(res){return res.json().catch(function(){return {};}).then(function(data){return {ok:res.ok,status:res.status,data:data};});});
+  }
+  function requireLogin(result){if(result.status===401||result.status===403){window.location.href='/login.html';return true;}return false;}
+
+  document.querySelectorAll('[data-tab]').forEach(function(button){
+    button.addEventListener('click',function(){
+      document.querySelectorAll('[data-tab]').forEach(function(b){b.classList.toggle('active',b===button);});
+      ['approvals','accounts','password'].forEach(function(name){
+        document.getElementById('panel-'+name).classList.toggle('hidden',name!==button.getAttribute('data-tab'));
+      });
+      if(button.getAttribute('data-tab')==='approvals')loadApprovals();
+      if(button.getAttribute('data-tab')==='accounts')loadAccounts();
+    });
+  });
+
+  document.getElementById('logout').addEventListener('click',function(){
+    api('/api/auth/logout',{method:'POST'}).finally(function(){window.location.href='/login.html';});
+  });
+
+  function decide(id,action,button){
+    button.disabled=true;
+    api('/api/auth/company-approvals/'+encodeURIComponent(id)+'/'+action,{method:'POST'}).then(function(r){
+      if(r.ok){show(action==='approve'?'Company approved.':'Company rejected.',true);loadApprovals();}
+      else{button.disabled=false;show((r.data&&r.data.error)||'Could not decide that company.',false);}
+    }).catch(function(){button.disabled=false;show('Could not decide that company.',false);});
+  }
+  function loadApprovals(){
+    var box=document.getElementById('approvals-list');box.innerHTML='<p class="muted">Loading…</p>';
+    api('/api/auth/company-approvals').then(function(r){
+      if(requireLogin(r))return;
+      if(!r.ok){box.innerHTML='<p class="muted">'+esc((r.data&&r.data.error)||'Could not load company approvals.')+'</p>';return;}
+      var rows=r.data.companies||[];
+      if(!rows.length){box.innerHTML='<p class="muted">No companies are waiting for approval.</p>';return;}
+      box.innerHTML=rows.map(function(row){
+        var contact=[row.contactName,row.contactEmail].filter(Boolean).join(' · ');
+        var meta=[row.industry?'Industry: '+row.industry:'',row.institutionName?'Institution: '+row.institutionName:'',row.address||'',row.timezone||'',row.requestedAt?'Requested '+fmt(row.requestedAt):''].filter(Boolean).join(' · ');
+        return '<div class="row"><div><strong>'+esc(row.name)+'</strong>'+(contact?'<div>'+esc(contact)+'</div>':'')+(meta?'<div class="meta">'+esc(meta)+'</div>':'')+'</div>'+
+          '<span class="actions"><button class="primary" type="button" data-approve="'+esc(row.id)+'">Approve</button>'+
+          '<button class="danger" type="button" data-reject="'+esc(row.id)+'">Reject</button></span></div>';
+      }).join('');
+      box.querySelectorAll('[data-approve]').forEach(function(b){b.addEventListener('click',function(){decide(b.getAttribute('data-approve'),'approve',b);});});
+      box.querySelectorAll('[data-reject]').forEach(function(b){b.addEventListener('click',function(){decide(b.getAttribute('data-reject'),'reject',b);});});
+    }).catch(function(){box.innerHTML='<p class="muted">Could not load company approvals.</p>';});
+  }
+
+  function statusLabel(row){return {active:'Active',deactivated:'Deactivated',pending:'Approval pending',rejected:'Not approved'}[row.status]||row.status;}
+  function companyRow(row){
+    var contact=[row.contactName,row.contactEmail].filter(Boolean).join(' · ');
+    var audit=[];
+    if(row.deactivatedAt)audit.push('Deactivated '+fmt(row.deactivatedAt)+(row.deactivatedByName?' by '+row.deactivatedByName:''));
+    if(row.reactivatedAt)audit.push('Reactivated '+fmt(row.reactivatedAt)+(row.reactivatedByName?' by '+row.reactivatedByName:''));
+    var meta=[row.branchKind==='main'?'Main branch':(row.institutionId?'Branch':''),contact,row.createdAt?'Created '+fmt(row.createdAt):'',row.lastLoginAt?'Last login '+fmt(row.lastLoginAt):'No successful login recorded',audit.join(' · ')].filter(Boolean).join(' · ');
+    var action='';
+    if(row.status==='active')action='<button class="danger" type="button" data-company-action="deactivate" data-company-id="'+esc(row.id)+'" data-company-name="'+esc(row.name)+'" data-branch-kind="'+esc(row.branchKind||'')+'">Deactivate</button>';
+    else if(row.status==='deactivated')action='<button class="primary" type="button" data-company-action="reactivate" data-company-id="'+esc(row.id)+'" data-company-name="'+esc(row.name)+'">Reactivate</button>';
+    else if(row.status==='pending')action='<span class="muted">Use Company approvals</span>';
+    var badgeClass=row.status==='active'?'active-badge':row.status==='deactivated'?'deactivated-badge':'pending-badge';
+    return '<div class="row"><div><strong>'+esc(row.name)+'</strong> <span class="badge '+badgeClass+'">'+esc(statusLabel(row))+'</span>'+(meta?'<div class="meta">'+esc(meta)+'</div>':'')+'</div><span class="actions">'+action+'</span></div>';
+  }
+  function act(url,message,success,button){
+    if(!window.confirm(message))return;
+    button.disabled=true;
+    api(url,{method:'POST'}).then(function(r){
+      if(r.ok){show(success,true);loadAccounts();}
+      else{button.disabled=false;show((r.data&&r.data.error)||'Could not update that company account.',false);}
+    }).catch(function(){button.disabled=false;show('Could not update that company account.',false);});
+  }
+  function loadAccounts(){
+    var box=document.getElementById('accounts-list');box.innerHTML='<p class="muted">Loading…</p>';
+    api('/api/auth/company-accounts').then(function(r){
+      if(requireLogin(r))return;
+      if(!r.ok){box.innerHTML='<p class="muted">'+esc((r.data&&r.data.error)||'Could not load company accounts.')+'</p>';return;}
+      var rows=r.data.companies||[];
+      if(!rows.length){box.innerHTML='<p class="muted">No companies found.</p>';return;}
+      var institutions={},standalone=[];
+      rows.forEach(function(row){
+        if(row.institutionId){
+          if(!institutions[row.institutionId])institutions[row.institutionId]={id:row.institutionId,name:row.institutionName||'Institution',rows:[]};
+          institutions[row.institutionId].rows.push(row);
+        }else standalone.push(row);
+      });
+      var html=standalone.map(companyRow).join('');
+      Object.keys(institutions).forEach(function(id){
+        var group=institutions[id],first=group.rows[0]||{};
+        var hasActive=group.rows.some(function(row){return row.status==='active';});
+        var hasDeactivated=group.rows.some(function(row){return row.status==='deactivated';});
+        var audit=[];
+        if(first.institutionDeactivatedAt)audit.push('Whole institution deactivated '+fmt(first.institutionDeactivatedAt)+(first.institutionDeactivatedByName?' by '+first.institutionDeactivatedByName:''));
+        if(first.institutionReactivatedAt)audit.push('Whole institution reactivated '+fmt(first.institutionReactivatedAt)+(first.institutionReactivatedByName?' by '+first.institutionReactivatedByName:''));
+        html+='<div class="group"><div class="row"><div><strong>'+esc(group.name)+'</strong><div class="meta">Institution · '+group.rows.length+' linked '+(group.rows.length===1?'branch':'branches')+(audit.length?' · '+esc(audit.join(' · ')):'')+'</div>'+
+          '<div class="meta">Deactivating only the main branch leaves other branches active, but the institution admin cannot sign in, switch branches, or manage the institution until the main branch is reactivated.</div></div>'+
+          '<span class="actions">'+
+          (hasActive?'<button class="danger" type="button" data-institution-action="deactivate" data-institution-id="'+esc(group.id)+'" data-institution-name="'+esc(group.name)+'">Deactivate whole institution</button>':'')+
+          (hasDeactivated?'<button class="primary" type="button" data-institution-action="reactivate" data-institution-id="'+esc(group.id)+'" data-institution-name="'+esc(group.name)+'">Reactivate whole institution</button>':'')+
+          '</span></div>'+group.rows.map(companyRow).join('')+'</div>';
+      });
+      box.innerHTML=html;
+      box.querySelectorAll('[data-company-action]').forEach(function(button){
+        button.addEventListener('click',function(){
+          var action=button.getAttribute('data-company-action'),name=button.getAttribute('data-company-name');
+          var message=action==='deactivate'
+            ?'Deactivate '+name+'? Its users will be signed out immediately and cannot sign in until it is reactivated. All data will be preserved.'+(button.getAttribute('data-branch-kind')==='main'?' Other branches will remain active, but the institution admin cannot sign in, switch branches, or manage the institution until this main branch is reactivated.':'')
+            :'Reactivate '+name+'? Its users will be able to sign in again.';
+          act('/api/auth/company-accounts/'+encodeURIComponent(button.getAttribute('data-company-id'))+'/'+action,message,action==='deactivate'?'Company deactivated.':'Company reactivated.',button);
+        });
+      });
+      box.querySelectorAll('[data-institution-action]').forEach(function(button){
+        button.addEventListener('click',function(){
+          var action=button.getAttribute('data-institution-action'),name=button.getAttribute('data-institution-name');
+          var message=action==='deactivate'
+            ?'Deactivate the whole '+name+' institution, including its main branch and every linked branch? Their users and viewing sessions will be signed out immediately. All data will be preserved.'
+            :'Reactivate the whole '+name+' institution, including every deactivated linked branch?';
+          act('/api/auth/company-accounts/institutions/'+encodeURIComponent(button.getAttribute('data-institution-id'))+'/'+action,message,action==='deactivate'?'Institution deactivated.':'Institution reactivated.',button);
+        });
+      });
+    }).catch(function(){box.innerHTML='<p class="muted">Could not load company accounts.</p>';});
+  }
+
+  document.getElementById('password-form').addEventListener('submit',function(e){
+    e.preventDefault();
+    var button=e.target.querySelector('button[type=submit]');button.disabled=true;
+    api('/api/auth/representative/change-password',{method:'POST',body:JSON.stringify({
+      currentPassword:document.getElementById('current-password').value,
+      newPassword:document.getElementById('new-password').value,
+      confirmPassword:document.getElementById('confirm-password').value
+    })}).then(function(r){
+      button.disabled=false;
+      if(r.ok){e.target.reset();show('Password changed. Your other representative sessions were signed out.',true);}
+      else show((r.data&&r.data.error)||'Could not change the password.',false);
+    }).catch(function(){button.disabled=false;show('Could not change the password.',false);});
+  });
+
+  api('/api/auth/representative/me').then(function(r){
+    if(requireLogin(r)||!r.ok)return;
+    document.getElementById('rep-email').textContent=r.data.representative.email;
+    loadApprovals();
+  }).catch(function(){window.location.href='/login.html';});
+})();
+</script>
+</body>
+</html>

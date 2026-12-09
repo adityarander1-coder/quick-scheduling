@@ -10,74 +10,13 @@ export type LoginActivitySource =
   | 'login'
   | 'invite_accept'
   | 'branch_invite_accept'
-  | 'plan_approval_login';
+  | 'plan_approval_login'
+  | 'representative_login';
 
-const DEFAULT_PLATFORM_REPRESENTATIVE_EMAIL = 'adityarander1@gmail.com';
 const REPEATED_FAILURE_THRESHOLD = 5;
 const REPEATED_FAILURE_WINDOW_MINUTES = 15;
 const LOGIN_ACTIVITY_RETENTION_DAYS = 180;
 let lastRetentionPruneAt = 0;
-
-function parseEmailList(value: string | undefined): string[] {
-  if (!value) return [];
-  return [...new Set(
-    value
-      .split(/[,;]/)
-      .map((part) => part.trim().toLowerCase())
-      .filter((part) => part.includes('@'))
-  )];
-}
-
-/**
- * The designated Quick Scheduling representative is a server-side allowlist,
- * not a company role. PLATFORM_REPRESENTATIVE_EMAILS is the explicit setting.
- * The fallbacks preserve the platform-notification account already used by
- * the app when that setting has not been added yet.
- */
-export function platformRepresentativeEmails(): string[] {
-  const explicit = parseEmailList(process.env.PLATFORM_REPRESENTATIVE_EMAILS);
-  if (explicit.length) return explicit;
-
-  const platformAlert = parseEmailList(process.env.PLATFORM_ALERT_EMAIL);
-  if (platformAlert.length) return platformAlert;
-
-  const notification = parseEmailList(process.env.NOTIFICATION_EMAIL);
-  if (notification.length) return notification;
-
-  return [DEFAULT_PLATFORM_REPRESENTATIVE_EMAIL];
-}
-
-export function isPlatformRepresentativeEmail(email: string | null | undefined): boolean {
-  if (!email) return false;
-  return platformRepresentativeEmails().includes(email.trim().toLowerCase());
-}
-
-export async function sessionUserIsPlatformRepresentative(req: Request): Promise<boolean> {
-  const userId = (req.session as any)?.userId;
-  if (!userId) return false;
-  const { rows } = await query(
-    `SELECT email FROM users WHERE id = $1 AND COALESCE(is_active, true) = true`,
-    [userId]
-  );
-  return rows.length > 0 && isPlatformRepresentativeEmail(rows[0].email);
-}
-
-export async function requirePlatformRepresentative(
-  req: Request,
-  res: Response,
-  next: NextFunction
-): Promise<void> {
-  try {
-    if (!(await sessionUserIsPlatformRepresentative(req))) {
-      res.status(403).json({ error: 'Only the designated Quick Scheduling representative can do this.' });
-      return;
-    }
-    next();
-  } catch (err) {
-    console.error('[company-approvals] representative check failed:', err);
-    res.status(500).json({ error: 'Something went wrong. Please try again.' });
-  }
-}
 
 export async function getCompanyApprovalStatus(
   companyId: string | null | undefined
@@ -210,6 +149,7 @@ async function alertCompanyOwners(input: {
 export interface RecordLoginActivityInput {
   companyId?: string | null;
   userId?: string | null;
+  representativeId?: string | null;
   userName?: string | null;
   attemptedEmail: string;
   outcome: 'success' | 'failure';
@@ -233,26 +173,29 @@ export async function recordLoginActivity(
     const source = input.source || 'login';
 
     let isNewDevice = false;
-    if (input.outcome === 'success' && input.userId) {
+    if (input.outcome === 'success' && (input.userId || input.representativeId)) {
       const { rows } = await query(
         `SELECT 1 FROM login_activity
-          WHERE user_id = $1 AND outcome = 'success' AND device_signature = $2
+          WHERE outcome = 'success' AND device_signature = $3
+            AND (($1::uuid IS NOT NULL AND user_id = $1)
+              OR ($2::uuid IS NOT NULL AND representative_id = $2))
           LIMIT 1`,
-        [input.userId, device.deviceSignature]
+        [input.userId || null, input.representativeId || null, device.deviceSignature]
       );
       isNewDevice = rows.length === 0;
     }
 
     const { rows } = await query(
       `INSERT INTO login_activity
-         (company_id, user_id, attempted_email, outcome, failure_reason, source,
+         (company_id, user_id, representative_id, attempted_email, outcome, failure_reason, source,
           ip_address, user_agent, browser, os, device_type, device_label,
           device_signature, is_new_device)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
        RETURNING id`,
       [
         input.companyId || null,
         input.userId || null,
+        input.representativeId || null,
         attemptedEmail,
         input.outcome,
         input.failureReason || null,
@@ -339,46 +282,30 @@ export async function notifyRepresentativesOfPendingCompany(input: {
   contactEmail?: string | null;
 }): Promise<void> {
   try {
-    const emails = platformRepresentativeEmails();
     const { rows } = await query(
-      `SELECT u.id, u.company_id
-         FROM users u
-         JOIN companies c ON c.id = u.company_id
-        WHERE lower(u.email) = ANY($1::text[])
-          AND COALESCE(u.is_active, true) = true
-          AND COALESCE(c.approval_status, 'approved') = 'approved'
-        ORDER BY CASE u.role WHEN 'owner' THEN 0 WHEN 'scheduler' THEN 1 ELSE 2 END,
-                 u.created_at ASC`,
-      [emails]
+      `SELECT email FROM platform_representatives
+        WHERE is_active = true AND password_hash IS NOT NULL
+        ORDER BY created_at ASC`
     );
-
     if (!rows.length) {
-      console.warn(
-        '[company-approvals] new company is pending, but no active approved-company account matches the representative allowlist.'
-      );
+      console.warn('[company-approvals] new company is pending, but no active representative login has completed setup.');
       return;
     }
-
-    const byCompany = new Map<string, string[]>();
-    for (const row of rows) {
-      const list = byCompany.get(row.company_id) || [];
-      list.push(row.id);
-      byCompany.set(row.company_id, list);
-    }
-
+    const { sendMail, escHtml } = await import('./mailer.js');
+    const base = (process.env.APP_URL || 'https://quick-scheduling.onrender.com').replace(/\/$/, '');
+    const link = `${base}/representative.html`;
     const contact = [input.contactName, input.contactEmail].filter(Boolean).join(' · ');
-    for (const [companyId, userIds] of byCompany) {
-      await notify({
-        companyId,
-        userIds,
-        category: 'approvals',
-        type: 'company_approval_requested',
-        title: 'New company waiting for approval',
-        body: `${input.companyName}${contact ? ` (${contact})` : ''} signed up and is waiting for approval.`,
-        link: 'settings/company-approvals',
-        bundleKey: `company_approval_requested:${input.companyId}`,
-        payload: { pendingCompanyId: input.companyId },
-      });
+    for (const row of rows) {
+      try {
+        await sendMail({
+          to: row.email,
+          subject: '[Quick Scheduling] New company waiting for approval',
+          text: `${input.companyName}${contact ? ` (${contact})` : ''} signed up and is waiting for approval.\n\nReview it here:\n${link}\n\n— Quick Scheduling`,
+          html: `<p><strong>${escHtml(input.companyName)}</strong>${contact ? ` (${escHtml(contact)})` : ''} signed up and is waiting for approval.</p><p><a href="${escHtml(link)}">Review company approvals</a></p><p>— Quick Scheduling</p>`,
+        });
+      } catch (err) {
+        console.error('[company-approvals] representative email failed:', err);
+      }
     }
   } catch (err) {
     console.error('[company-approvals] representative alert failed:', err);

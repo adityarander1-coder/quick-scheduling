@@ -14,11 +14,16 @@ import { getBranchLink } from '../util/institutions';
 import {
   companyApprovalBlockedMessage,
   getCompanyAccessStatus,
-  isPlatformRepresentativeEmail,
   notifyRepresentativesOfPendingCompany,
   recordLoginActivity,
-  requirePlatformRepresentative,
 } from '../util/loginActivity.js';
+import {
+  createRepresentativeSetupToken,
+  findRepresentativeByEmail,
+  hashRepresentativeToken,
+  representativeActor,
+  requirePlatformRepresentative,
+} from '../util/representative.js';
 import { notify } from '../util/notify.js';
 
 const router = Router();
@@ -136,6 +141,17 @@ export function setSession(req: Request, userId: string, companyId: string, role
   });
 }
 
+export function setRepresentativeSession(req: Request, representativeId: string, email: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    req.session.regenerate((err) => {
+      if (err) return reject(err);
+      req.session.representativeId = representativeId;
+      req.session.representativeEmail = email;
+      req.session.save((saveErr) => (saveErr ? reject(saveErr) : resolve()));
+    });
+  });
+}
+
 async function loadUserAndCompany(userId: string) {
   const { rows } = await query<DbUser & { company_name: string; approval_status: string; account_status: string }>(
     `SELECT u.id, u.company_id, u.first_name, u.last_name, u.name, u.nickname, u.email, u.alt_email, u.phone, u.department_id,
@@ -151,7 +167,6 @@ async function loadUserAndCompany(userId: string) {
   return {
     user: publicUser(u),
     company: { id: u.company_id, name: u.company_name, approvalStatus: u.approval_status, accountStatus: u.account_status },
-    isPlatformRepresentative: isPlatformRepresentativeEmail(u.email),
   };
 }
 
@@ -384,6 +399,28 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
       return;
     }
     const cleanEmail = String(email).trim();
+    const representative = await findRepresentativeByEmail(cleanEmail);
+    if (representative?.is_active && representative.password_hash) {
+      const representativeMatches = await bcrypt.compare(String(password), representative.password_hash);
+      if (representativeMatches) {
+        await setRepresentativeSession(req, representative.id, representative.email);
+        await query(
+          'UPDATE platform_representatives SET last_login_at = now(), updated_at = now() WHERE id = $1',
+          [representative.id]
+        );
+        await recordLoginActivity(req, {
+          representativeId: representative.id,
+          attemptedEmail: cleanEmail,
+          outcome: 'success',
+          source: 'representative_login',
+        });
+        res.json({
+          representative: { id: representative.id, email: representative.email },
+          redirectTo: '/representative.html',
+        });
+        return;
+      }
+    }
     const { rows } = await query<DbUser & { company_name: string; approval_status: string; account_status: string }>(
       `SELECT u.*, c.name AS company_name,
               COALESCE(c.approval_status, 'approved') AS approval_status,
@@ -395,9 +432,11 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
     const bad = () => res.status(401).json({ error: 'Email or password is incorrect.' });
     if (!rows.length) {
       await recordLoginActivity(req, {
+        representativeId: representative?.id || null,
         attemptedEmail: cleanEmail,
         outcome: 'failure',
-        failureReason: 'unknown_email',
+        failureReason: representative ? 'invalid_password' : 'unknown_email',
+        source: representative ? 'representative_login' : 'login',
       });
       bad();
       return;
@@ -415,6 +454,15 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
       // exactly one account. Unknown/ambiguous attempts stay company-less
       // so they cannot leak into the wrong owner's Login activity.
       const only = rows.length === 1 ? rows[0] : null;
+      if (representative) {
+        await recordLoginActivity(req, {
+          representativeId: representative.id,
+          attemptedEmail: cleanEmail,
+          outcome: 'failure',
+          failureReason: 'invalid_password',
+          source: 'representative_login',
+        });
+      }
       await recordLoginActivity(req, {
         companyId: only?.company_id || null,
         userId: only?.id || null,
@@ -477,7 +525,7 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
     res.json({
       user: publicUser(user),
       company: { id: user.company_id, name: user.company_name, approvalStatus: user.approval_status, accountStatus: user.account_status },
-      isPlatformRepresentative: isPlatformRepresentativeEmail(user.email),
+      redirectTo: '/app.html',
     });
   } catch (err) {
     console.error('[auth] login failed:', err);
@@ -644,10 +692,179 @@ router.get('/login-activity', requireRole('owner'), async (req: Request, res: Re
   }
 });
 
+// GET /api/auth/representative/me — separate platform identity only.
+router.get('/representative/me', requirePlatformRepresentative, async (req: Request, res: Response) => {
+  const actor = representativeActor(req);
+  res.json({ ok: true, representative: actor, redirectTo: '/representative.html' });
+});
+
+// POST /api/auth/representative/change-password — representative only;
+// revokes every other representative session.
+router.post(
+  '/representative/change-password',
+  requirePlatformRepresentative,
+  async (req: Request, res: Response) => {
+    try {
+      const actor = representativeActor(req);
+      const { currentPassword, newPassword, confirmPassword } = req.body ?? {};
+      if (!currentPassword || !newPassword || !confirmPassword) {
+        res.status(400).json({ error: 'Enter your current password and the new password twice.' });
+        return;
+      }
+      if (String(newPassword) !== String(confirmPassword)) {
+        res.status(400).json({ error: 'The new passwords do not match.' });
+        return;
+      }
+      const policyError = passwordPolicyError(newPassword);
+      if (policyError) {
+        res.status(400).json({ error: policyError });
+        return;
+      }
+      const { rows } = await query(
+        'SELECT password_hash FROM platform_representatives WHERE id = $1 AND is_active = true',
+        [actor.id]
+      );
+      if (!rows.length || !rows[0].password_hash ||
+          !(await bcrypt.compare(String(currentPassword), rows[0].password_hash))) {
+        res.status(400).json({ error: 'Your current password is not correct.' });
+        return;
+      }
+      const hash = await bcrypt.hash(String(newPassword), BCRYPT_COST);
+      await query(
+        'UPDATE platform_representatives SET password_hash = $1, updated_at = now() WHERE id = $2',
+        [hash, actor.id]
+      );
+      await query(
+        `DELETE FROM sessions WHERE sess ->> 'representativeId' = $1 AND sid <> $2`,
+        [actor.id, req.sessionID]
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('[auth] representative change password failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+// GET /api/auth/representative/setup/:token — validates a setup/reset link
+// without consuming it. Invalid, expired, and used links look the same.
+router.get('/representative/setup/:token', loginLimiter, async (req: Request, res: Response) => {
+  try {
+    const token = String(req.params.token || '');
+    if (!/^[0-9a-f]{64}$/i.test(token)) {
+      res.status(400).json({ error: 'This setup link is invalid or has expired.' });
+      return;
+    }
+    const { rows } = await query(
+      `SELECT r.email, t.purpose, t.expires_at
+         FROM platform_representative_tokens t
+         JOIN platform_representatives r ON r.id = t.representative_id
+        WHERE t.token_hash = $1 AND t.used_at IS NULL AND t.expires_at > now()
+          AND r.is_active = true`,
+      [hashRepresentativeToken(token)]
+    );
+    if (!rows.length) {
+      res.status(400).json({ error: 'This setup link is invalid or has expired.' });
+      return;
+    }
+    res.json({ ok: true, email: rows[0].email, purpose: rows[0].purpose, expiresAt: rows[0].expires_at });
+  } catch (err) {
+    console.error('[auth] representative setup lookup failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// POST /api/auth/representative/setup — atomically consumes the token and
+// sets the representative password. Existing representative sessions die.
+router.post('/representative/setup', loginLimiter, async (req: Request, res: Response) => {
+  try {
+    const { token, password, confirmPassword } = req.body ?? {};
+    if (!token || !password || !confirmPassword) {
+      res.status(400).json({ error: 'Enter the new password twice.' });
+      return;
+    }
+    if (String(password) !== String(confirmPassword)) {
+      res.status(400).json({ error: 'The passwords do not match.' });
+      return;
+    }
+    const policyError = passwordPolicyError(password);
+    if (policyError) {
+      res.status(400).json({ error: policyError });
+      return;
+    }
+    if (!/^[0-9a-f]{64}$/i.test(String(token))) {
+      res.status(400).json({ error: 'This setup link is invalid or has expired.' });
+      return;
+    }
+    const passwordHash = await bcrypt.hash(String(password), BCRYPT_COST);
+    const { rows } = await query(
+      `WITH claimed AS (
+         UPDATE platform_representative_tokens
+            SET used_at = now()
+          WHERE token_hash = $1 AND used_at IS NULL AND expires_at > now()
+          RETURNING representative_id
+       )
+       UPDATE platform_representatives r
+          SET password_hash = $2, updated_at = now()
+         FROM claimed
+        WHERE r.id = claimed.representative_id AND r.is_active = true
+        RETURNING r.id, r.email`,
+      [hashRepresentativeToken(String(token)), passwordHash]
+    );
+    if (!rows.length) {
+      res.status(400).json({ error: 'This setup link is invalid or has expired.' });
+      return;
+    }
+    await query(`DELETE FROM sessions WHERE sess ->> 'representativeId' = $1`, [rows[0].id]);
+    res.json({ ok: true, email: rows[0].email, redirectTo: '/login.html' });
+  } catch (err) {
+    console.error('[auth] representative setup failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// POST /api/auth/representative/bootstrap-setup — operator-only recovery /
+// first-setup link generation. Requires a strong env secret in a header;
+// there is no default secret and the token is never logged.
+router.post('/representative/bootstrap-setup', loginLimiter, async (req: Request, res: Response) => {
+  try {
+    const configured = process.env.REPRESENTATIVE_BOOTSTRAP_SECRET || '';
+    const supplied = String(req.get('x-representative-bootstrap-secret') || '');
+    const configuredBuf = Buffer.from(configured);
+    const suppliedBuf = Buffer.from(supplied);
+    const authorized =
+      configured.length >= 32 &&
+      configuredBuf.length === suppliedBuf.length &&
+      crypto.timingSafeEqual(configuredBuf, suppliedBuf);
+    if (!authorized) {
+      res.status(403).json({ error: 'Not authorized.' });
+      return;
+    }
+    const email = String(req.body?.email || 'adityarander@gmail.com').trim();
+    const representative = await findRepresentativeByEmail(email);
+    if (!representative || !representative.is_active) {
+      res.status(404).json({ error: 'Representative account not found.' });
+      return;
+    }
+    const purpose = representative.password_hash ? 'reset' : 'setup';
+    const { token, expiresAt } = await createRepresentativeSetupToken(representative.id, purpose);
+    const base = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+    res.json({
+      ok: true,
+      email: representative.email,
+      purpose,
+      expiresAt: expiresAt.toISOString(),
+      setupUrl: `${base}/representative-setup.html?token=${token}`,
+    });
+  } catch (err) {
+    console.error('[auth] representative bootstrap setup failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
 // GET /api/auth/company-approvals — designated representative only.
 router.get(
   '/company-approvals',
-  requireAuth,
   requirePlatformRepresentative,
   async (_req: Request, res: Response) => {
     try {
@@ -696,7 +913,9 @@ async function decideCompanyApproval(req: Request, res: Response, approve: boole
     `UPDATE companies
         SET approval_status = $1,
             approval_decided_at = now(),
-            approval_decided_by = $2,
+            approval_decided_by = NULL,
+            approval_decided_by_representative_id = $2,
+            approval_decided_by_email = $4,
             trial_ends_at = CASE
               WHEN $1 = 'approved' AND billing_status = 'trial'
                 THEN now() + interval '30 days'
@@ -707,7 +926,7 @@ async function decideCompanyApproval(req: Request, res: Response, approve: boole
             billing_updated_at = now()
       WHERE id = $3 AND COALESCE(approval_status, 'approved') = 'pending'
       RETURNING id, name, billing_status, trial_ends_at`,
-    [nextStatus, req.session.userId!, companyId]
+    [nextStatus, representativeActor(req).id, companyId, representativeActor(req).email]
   );
 
   if (!rows.length) {
@@ -792,7 +1011,6 @@ async function decideCompanyApproval(req: Request, res: Response, approve: boole
 
 router.post(
   '/company-approvals/:companyId/approve',
-  requireAuth,
   requirePlatformRepresentative,
   async (req: Request, res: Response) => {
     try {
@@ -806,7 +1024,6 @@ router.post(
 
 router.post(
   '/company-approvals/:companyId/reject',
-  requireAuth,
   requirePlatformRepresentative,
   async (req: Request, res: Response) => {
     try {
@@ -820,15 +1037,6 @@ router.post(
 
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-async function representativeOwnCompanyIds(req: Request): Promise<Set<string>> {
-  const ids = new Set<string>();
-  if (req.session.companyId) ids.add(req.session.companyId);
-  if ((req.session as any).homeCompanyId) ids.add((req.session as any).homeCompanyId);
-  const { rows } = await query('SELECT company_id FROM users WHERE id = $1', [req.session.userId!]);
-  if (rows[0]?.company_id) ids.add(rows[0].company_id);
-  return ids;
-}
 
 async function revokeCompanySessions(companyIds: string[]): Promise<void> {
   if (!companyIds.length) return;
@@ -899,7 +1107,6 @@ async function notifyCompanyAccountChange(
 // Branch companies carry their institution grouping for the Settings list.
 router.get(
   '/company-accounts',
-  requireAuth,
   requirePlatformRepresentative,
   async (_req: Request, res: Response) => {
     try {
@@ -910,17 +1117,17 @@ router.get(
                 c.approval_requested_at AS "approvalRequestedAt",
                 c.approval_decided_at AS "approvalDecidedAt",
                 c.deactivated_at AS "deactivatedAt",
-                deactivated_by.name AS "deactivatedByName",
+                COALESCE(c.deactivated_by_email, deactivated_by.name) AS "deactivatedByName",
                 c.reactivated_at AS "reactivatedAt",
-                reactivated_by.name AS "reactivatedByName",
+                COALESCE(c.reactivated_by_email, reactivated_by.name) AS "reactivatedByName",
                 owner.name AS "contactName", owner.email AS "contactEmail",
                 last_login."lastLoginAt",
                 inst.id AS "institutionId", inst.legal_name AS "institutionName",
                 ib.kind AS "branchKind",
                 inst.deactivated_at AS "institutionDeactivatedAt",
-                inst_deactivated_by.name AS "institutionDeactivatedByName",
+                COALESCE(inst.deactivated_by_email, inst_deactivated_by.name) AS "institutionDeactivatedByName",
                 inst.reactivated_at AS "institutionReactivatedAt",
-                inst_reactivated_by.name AS "institutionReactivatedByName"
+                COALESCE(inst.reactivated_by_email, inst_reactivated_by.name) AS "institutionReactivatedByName"
            FROM companies c
            LEFT JOIN LATERAL (
              SELECT name, email
@@ -984,14 +1191,6 @@ async function setCompanyAccountStatus(
   }
   const company = existing[0];
   if (deactivate) {
-    const ownIds = await representativeOwnCompanyIds(req);
-    if (ownIds.has(companyId)) {
-      res.status(403).json({
-        error: 'You cannot deactivate your own company.',
-        accountStatus: company.account_status,
-      });
-      return;
-    }
     if (company.approval_status !== 'approved') {
       res.status(409).json({
         error: 'Only an approved company can be deactivated. Use Company approvals for a pending company.',
@@ -1014,21 +1213,25 @@ async function setCompanyAccountStatus(
       ? `UPDATE companies
             SET account_status = 'deactivated',
                 deactivated_at = now(),
-                deactivated_by = $2
+                deactivated_by = NULL,
+                deactivated_by_representative_id = $2,
+                deactivated_by_email = $3
           WHERE id = $1
             AND COALESCE(approval_status, 'approved') = 'approved'
             AND COALESCE(account_status, 'active') = 'active'
           RETURNING id, name, approval_status, account_status,
-                    deactivated_at, deactivated_by, reactivated_at, reactivated_by`
+                    deactivated_at, deactivated_by, deactivated_by_representative_id, deactivated_by_email, reactivated_at, reactivated_by, reactivated_by_representative_id, reactivated_by_email`
       : `UPDATE companies
             SET account_status = 'active',
                 reactivated_at = now(),
-                reactivated_by = $2
+                reactivated_by = NULL,
+                reactivated_by_representative_id = $2,
+                reactivated_by_email = $3
           WHERE id = $1
             AND COALESCE(account_status, 'active') = 'deactivated'
           RETURNING id, name, approval_status, account_status,
-                    deactivated_at, deactivated_by, reactivated_at, reactivated_by`,
-    [companyId, req.session.userId!]
+                    deactivated_at, deactivated_by, deactivated_by_representative_id, deactivated_by_email, reactivated_at, reactivated_by, reactivated_by_representative_id, reactivated_by_email`,
+    [companyId, representativeActor(req).id, representativeActor(req).email]
   );
   if (!rows.length) {
     res.status(409).json({ error: 'That company account status has already changed.' });
@@ -1045,16 +1248,15 @@ async function setCompanyAccountStatus(
       accountStatus: rows[0].account_status,
       status: deactivate ? 'deactivated' : 'active',
       deactivatedAt: rows[0].deactivated_at,
-      deactivatedBy: rows[0].deactivated_by,
+      deactivatedBy: rows[0].deactivated_by_representative_id || rows[0].deactivated_by,
       reactivatedAt: rows[0].reactivated_at,
-      reactivatedBy: rows[0].reactivated_by,
+      reactivatedBy: rows[0].reactivated_by_representative_id || rows[0].reactivated_by,
     },
   });
 }
 
 router.post(
   '/company-accounts/:companyId/deactivate',
-  requireAuth,
   requirePlatformRepresentative,
   async (req: Request, res: Response) => {
     try {
@@ -1068,7 +1270,6 @@ router.post(
 
 router.post(
   '/company-accounts/:companyId/reactivate',
-  requireAuth,
   requirePlatformRepresentative,
   async (req: Request, res: Response) => {
     try {
@@ -1112,14 +1313,6 @@ async function setInstitutionAccountStatus(
     res.status(404).json({ error: 'Institution has no linked branches.' });
     return;
   }
-  if (deactivate) {
-    const ownIds = await representativeOwnCompanyIds(req);
-    if (branches.some((branch: any) => ownIds.has(branch.id))) {
-      res.status(403).json({ error: 'You cannot deactivate your own institution.' });
-      return;
-    }
-  }
-
   const affected = branches.filter((branch: any) =>
     deactivate
       ? branch.approval_status === 'approved' && branch.account_status === 'active'
@@ -1140,31 +1333,35 @@ async function setInstitutionAccountStatus(
       ? `UPDATE companies
             SET account_status = 'deactivated',
                 deactivated_at = now(),
-                deactivated_by = $2
+                deactivated_by = NULL,
+                deactivated_by_representative_id = $2,
+                deactivated_by_email = $3
           WHERE id = ANY($1::uuid[])
             AND COALESCE(approval_status, 'approved') = 'approved'
             AND COALESCE(account_status, 'active') = 'active'`
       : `UPDATE companies
             SET account_status = 'active',
                 reactivated_at = now(),
-                reactivated_by = $2
+                reactivated_by = NULL,
+                reactivated_by_representative_id = $2,
+                reactivated_by_email = $3
           WHERE id = ANY($1::uuid[])
             AND COALESCE(account_status, 'active') = 'deactivated'`,
-    [affectedIds, req.session.userId!]
+    [affectedIds, representativeActor(req).id, representativeActor(req).email]
   );
   const { rows: institutionRows } = await query(
     deactivate
       ? `UPDATE institutions
-            SET deactivated_at = now(), deactivated_by = $2
+            SET deactivated_at = now(), deactivated_by = NULL, deactivated_by_representative_id = $2, deactivated_by_email = $3
           WHERE id = $1
-          RETURNING id, legal_name, deactivated_at, deactivated_by,
-                    reactivated_at, reactivated_by`
+          RETURNING id, legal_name, deactivated_at, deactivated_by, deactivated_by_representative_id, deactivated_by_email,
+                    reactivated_at, reactivated_by, reactivated_by_representative_id, reactivated_by_email`
       : `UPDATE institutions
-            SET reactivated_at = now(), reactivated_by = $2
+            SET reactivated_at = now(), reactivated_by = NULL, reactivated_by_representative_id = $2, reactivated_by_email = $3
           WHERE id = $1
-          RETURNING id, legal_name, deactivated_at, deactivated_by,
-                    reactivated_at, reactivated_by`,
-    [institutionId, req.session.userId!]
+          RETURNING id, legal_name, deactivated_at, deactivated_by, deactivated_by_representative_id, deactivated_by_email,
+                    reactivated_at, reactivated_by, reactivated_by_representative_id, reactivated_by_email`,
+    [institutionId, representativeActor(req).id, representativeActor(req).email]
   );
 
   if (deactivate) await revokeCompanySessions(affectedIds);
@@ -1179,9 +1376,9 @@ async function setInstitutionAccountStatus(
       id: institutionRows[0].id,
       name: institutionRows[0].legal_name,
       deactivatedAt: institutionRows[0].deactivated_at,
-      deactivatedBy: institutionRows[0].deactivated_by,
+      deactivatedBy: institutionRows[0].deactivated_by_representative_id || institutionRows[0].deactivated_by,
       reactivatedAt: institutionRows[0].reactivated_at,
-      reactivatedBy: institutionRows[0].reactivated_by,
+      reactivatedBy: institutionRows[0].reactivated_by_representative_id || institutionRows[0].reactivated_by,
     },
     affectedCompanyIds: affectedIds,
     affectedCount: affectedIds.length,
@@ -1193,7 +1390,6 @@ async function setInstitutionAccountStatus(
 
 router.post(
   '/company-accounts/institutions/:institutionId/deactivate',
-  requireAuth,
   requirePlatformRepresentative,
   async (req: Request, res: Response) => {
     try {
@@ -1207,7 +1403,6 @@ router.post(
 
 router.post(
   '/company-accounts/institutions/:institutionId/reactivate',
-  requireAuth,
   requirePlatformRepresentative,
   async (req: Request, res: Response) => {
     try {

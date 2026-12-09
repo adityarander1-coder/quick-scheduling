@@ -77,6 +77,30 @@ if (!isProd) {
   );
 }
 
+// A representative session is platform-only: it may use representative
+// controls and logout, never company/workspace APIs (including public-token
+// company endpoints reached with that cookie).
+app.use('/api', (req: Request, res: Response, next: NextFunction) => {
+  if (!req.session?.representativeId) {
+    next();
+    return;
+  }
+  const path = req.path || '/';
+  const allowed =
+    (req.method === 'POST' && path === '/auth/logout') ||
+    path === '/auth/representative/me' ||
+    path === '/auth/representative/change-password' ||
+    path === '/auth/company-approvals' ||
+    path.startsWith('/auth/company-approvals/') ||
+    path === '/auth/company-accounts' ||
+    path.startsWith('/auth/company-accounts/');
+  if (allowed) {
+    next();
+    return;
+  }
+  res.status(403).json({ error: 'The representative account cannot access company workspaces.' });
+});
+
 app.use('/api/auth', authRouter);
 // In-app mailbox webhook: provider secret, not a user session — mounted
 // before the billing write gate so inbound mail is never blocked by it.
@@ -133,21 +157,32 @@ function sendPublicPage(res: Response): void {
 
 // GET / → /app.html when signed in, else the private/public page above.
 app.get('/', (req: Request, res: Response) => {
-  if (req.session?.userId) res.redirect('/app.html');
+  if (req.session?.representativeId) res.redirect('/representative.html');
+  else if (req.session?.userId) res.redirect('/app.html');
   else sendPublicPage(res);
 });
 
 // Direct landing links get the same treatment; in private mode a signed-in
 // user goes to the app instead of seeing the preserved information page.
 app.get('/landing.html', (req: Request, res: Response) => {
-  if (req.session?.userId && !publicInformationPageEnabled) res.redirect('/app.html');
+  if (req.session?.representativeId && !publicInformationPageEnabled) res.redirect('/representative.html');
+  else if (req.session?.userId && !publicInformationPageEnabled) res.redirect('/app.html');
   else sendPublicPage(res);
+});
+
+app.get('/representative.html', (req: Request, res: Response, next: NextFunction) => {
+  if (!req.session?.representativeId || req.session?.userId || req.session?.companyId) {
+    res.redirect('/login.html');
+    return;
+  }
+  next();
 });
 
 // Guard logged-in pages server-side: anonymous visitors are bounced to /login.html.
 // /apply.html is public (candidate intake); /team.html needs any login;
 // /candidates.html needs owner/scheduler (checked again in the API).
 app.get('/home.html', (req: Request, res: Response, next: NextFunction) => {
+  if (req.session?.representativeId) { res.redirect('/representative.html'); return; }
   if (!req.session?.userId) {
     res.redirect('/login.html');
     return;
@@ -155,6 +190,7 @@ app.get('/home.html', (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 app.get('/team.html', (req: Request, res: Response, next: NextFunction) => {
+  if (req.session?.representativeId) { res.redirect('/representative.html'); return; }
   if (!req.session?.userId) {
     res.redirect('/login.html');
     return;
@@ -162,6 +198,7 @@ app.get('/team.html', (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 app.get('/schedule.html', (req: Request, res: Response, next: NextFunction) => {
+  if (req.session?.representativeId) { res.redirect('/representative.html'); return; }
   if (!req.session?.userId) {
     res.redirect('/login.html');
     return;
@@ -169,6 +206,7 @@ app.get('/schedule.html', (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 app.get('/rotations.html', (req: Request, res: Response, next: NextFunction) => {
+  if (req.session?.representativeId) { res.redirect('/representative.html'); return; }
   const role = req.session?.role;
   if (!req.session?.userId || (role !== 'owner' && role !== 'scheduler')) {
     res.redirect('/login.html');
@@ -177,6 +215,7 @@ app.get('/rotations.html', (req: Request, res: Response, next: NextFunction) => 
   next();
 });
 app.get('/history-view.html', (req: Request, res: Response, next: NextFunction) => {
+  if (req.session?.representativeId) { res.redirect('/representative.html'); return; }
   // Frozen History copies (Deepika, 2026-11-17): read-only, login-based,
   // owner/scheduler like rotations.html. Department scoping is enforced
   // again by the history API itself.
@@ -188,6 +227,7 @@ app.get('/history-view.html', (req: Request, res: Response, next: NextFunction) 
   next();
 });
 app.get('/settings.html', (req: Request, res: Response, next: NextFunction) => {
+  if (req.session?.representativeId) { res.redirect('/representative.html'); return; }
   const role = req.session?.role;
   if (!req.session?.userId || (role !== 'owner' && role !== 'scheduler')) {
     res.redirect('/login.html');
@@ -196,6 +236,7 @@ app.get('/settings.html', (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 app.get('/app.html', (req: Request, res: Response, next: NextFunction) => {
+  if (req.session?.representativeId) { res.redirect('/representative.html'); return; }
   // All signed-in roles may load app.html; the client renders per role
   // (owner/scheduler: admin view + My schedule switcher; employee: My schedule only).
   if (!req.session?.userId) {
@@ -205,6 +246,7 @@ app.get('/app.html', (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 app.get('/candidates.html', (req: Request, res: Response, next: NextFunction) => {
+  if (req.session?.representativeId) { res.redirect('/representative.html'); return; }
   const role = req.session?.role;
   if (!req.session?.userId || (role !== 'owner' && role !== 'scheduler')) {
     res.redirect('/login.html');

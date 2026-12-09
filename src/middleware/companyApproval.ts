@@ -2,15 +2,14 @@ import type { NextFunction, Request, Response } from 'express';
 import {
   companyApprovalBlockedMessage,
   getCompanyAccessStatus,
-  sessionUserIsPlatformRepresentative,
 } from '../util/loginActivity.js';
 
 /**
  * Defense in depth for a session that already existed when a company became
  * pending/rejected/deactivated. Normal sign-in and signup do not create such a session.
  * Auth status/logout, representative approval endpoints, and switching back
- * to the home company remain available. A representative may also read the
- * bell so a pending-company alert is reachable from that session.
+ * to the home company remain available. Representative sessions have no
+ * companyId and are handled by their own authorization gate.
  */
 export async function companyApprovalGate(
   req: Request,
@@ -41,16 +40,6 @@ export async function companyApprovalGate(
   try {
     const status = await getCompanyAccessStatus(session.companyId);
     if (!status || status === 'approved') {
-      next();
-      return;
-    }
-
-    const representativeBellRead =
-      (req.method === 'GET' && (path === '/notifications' || path === '/notifications/unread-count')) ||
-      (req.method === 'POST' &&
-        (path === '/notifications/read-all' || /^\/notifications\/[^/]+\/read$/.test(path)));
-
-    if (representativeBellRead && (await sessionUserIsPlatformRepresentative(req))) {
       next();
       return;
     }

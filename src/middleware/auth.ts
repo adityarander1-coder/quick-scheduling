@@ -13,6 +13,9 @@ declare module 'express-session' {
     /** Institution branch viewing: the admin's home (main branch)
      * company while companyId points at a branch they switched into. */
     homeCompanyId?: string;
+    /** Separate platform representative identity; never combined with a company session. */
+    representativeId?: string;
+    representativeEmail?: string;
   }
 }
 

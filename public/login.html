@@ -77,9 +77,10 @@
         }).then(function (result) {
           submitBtn.disabled = false;
           if (result.ok) {
-            // Route by role (2026-10-12): owner/scheduler -> admin view, employee ->
-            // the shared "My schedule" view. Both live in app.html; its init picks
-            // the right view, so employees land directly on My schedule.
+            if (result.data && result.data.redirectTo === '/representative.html') {
+              window.location.href = '/representative.html';
+              return;
+            }
             fetch('/api/auth/me', { credentials: 'same-origin' })
               .then(function (res) { return res.json().then(function (data) { return { ok: res.ok, data: data }; }); })
               .then(function (meResult) {

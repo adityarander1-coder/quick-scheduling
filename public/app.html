@@ -13409,8 +13409,6 @@ window.qsNpOfferSend = function (btn) {
           <button class="subtab-btn" data-subtab="meetings">Meeting services</button>
           <button class="subtab-btn hidden" data-subtab="branches" id="subtab-btn-branches">Branches</button>
           <button class="subtab-btn hidden" data-subtab="login-activity" id="subtab-btn-login-activity">Login activity</button>
-          <button class="subtab-btn hidden" data-subtab="company-approvals" id="subtab-btn-company-approvals">Company approvals</button>
-          <button class="subtab-btn hidden" data-subtab="company-accounts" id="subtab-btn-company-accounts">Company accounts</button>
         </nav>
       </div>
       <div class="card">
@@ -20568,278 +20566,6 @@ window.qsNpOfferSend = function (btn) {
               (function gate() {
                 if (window.currentRole === 'owner') btn.classList.remove('hidden');
                 else if (window.currentRole) btn.classList.add('hidden');
-                else setTimeout(gate, 400);
-              })();
-            })();
-            </script>
-          </div>
-          <div id="subtab-company-approvals" class="sub-panel">
-            <div class="set-head-row">
-              <h3 class="set-h3" style="margin:0">Company approvals</h3>
-              <button type="button" class="btn-secondary" id="company-approvals-refresh" style="padding:0.4rem 0.8rem;border-radius:8px">Refresh</button>
-            </div>
-            <p class="set-desc">New companies waiting for a Quick Scheduling representative. They cannot sign in or use their workspace until approved.</p>
-            <div id="company-approvals-list"><p class="muted">Loading…</p></div>
-            <script>
-            (function () {
-              var box = document.getElementById('company-approvals-list');
-              var btn = document.getElementById('subtab-btn-company-approvals');
-              function escCA(s) {
-                return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
-                  .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-              }
-              function fmtCA(iso) {
-                var d = new Date(iso);
-                return isNaN(d.getTime()) ? '' : d.toLocaleString(undefined, {
-                  month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit'
-                });
-              }
-              function decide(id, action, button) {
-                button.disabled = true;
-                api('/api/auth/company-approvals/' + encodeURIComponent(id) + '/' + action, { method: 'POST' })
-                  .then(function (r) {
-                    if (r.ok) {
-                      pageSuccess(action === 'approve' ? 'Company approved.' : 'Company rejected.');
-                      load();
-                    } else {
-                      button.disabled = false;
-                      pageError((r.data && r.data.error) || 'Could not decide that company.');
-                    }
-                  })
-                  .catch(function () {
-                    button.disabled = false;
-                    pageError('Could not decide that company.');
-                  });
-              }
-              function load() {
-                box.innerHTML = '<p class="muted">Loading…</p>';
-                api('/api/auth/company-approvals').then(function (r) {
-                  if (!r.ok) {
-                    box.innerHTML = '<p class="muted">' + escCA((r.data && r.data.error) || 'Company approvals are available only to the designated representative.') + '</p>';
-                    return;
-                  }
-                  var rows = r.data.companies || [];
-                  if (!rows.length) {
-                    box.innerHTML = '<p class="muted">No companies are waiting for approval.</p>';
-                    return;
-                  }
-                  box.innerHTML = rows.map(function (row) {
-                    var contact = [row.contactName, row.contactEmail].filter(Boolean).join(' · ');
-                    var meta = [
-                      row.industry ? 'Industry: ' + row.industry : '',
-                      row.institutionName ? 'Institution: ' + row.institutionName : '',
-                      row.address || '',
-                      row.timezone || '',
-                      row.requestedAt ? 'Requested ' + fmtCA(row.requestedAt) : ''
-                    ].filter(Boolean).join(' · ');
-                    return '<div class="set-row" style="align-items:flex-start">' +
-                      '<div class="set-row-name"><strong>' + escCA(row.name) + '</strong>' +
-                      (contact ? '<div style="font-size:0.9rem">' + escCA(contact) + '</div>' : '') +
-                      (meta ? '<div style="font-size:0.85rem;color:var(--dim)">' + escCA(meta) + '</div>' : '') +
-                      '</div>' +
-                      '<span style="display:flex;gap:0.45rem;flex-wrap:wrap">' +
-                      '<button type="button" class="btn" data-company-approve="' + escCA(row.id) + '" style="padding:0.4rem 0.8rem;border-radius:8px">Approve</button>' +
-                      '<button type="button" class="btn-danger" data-company-reject="' + escCA(row.id) + '" style="padding:0.4rem 0.8rem;border-radius:8px">Reject</button>' +
-                      '</span></div>';
-                  }).join('');
-                  box.querySelectorAll('[data-company-approve]').forEach(function (button) {
-                    button.addEventListener('click', function () {
-                      decide(button.getAttribute('data-company-approve'), 'approve', button);
-                    });
-                  });
-                  box.querySelectorAll('[data-company-reject]').forEach(function (button) {
-                    button.addEventListener('click', function () {
-                      decide(button.getAttribute('data-company-reject'), 'reject', button);
-                    });
-                  });
-                }).catch(function () {
-                  box.innerHTML = '<p class="muted">Could not load company approvals.</p>';
-                });
-              }
-              window.qsLoadCompanyApprovals = load;
-              btn.addEventListener('click', load);
-              document.getElementById('company-approvals-refresh').addEventListener('click', load);
-              (function gate() {
-                if (window.isPlatformRepresentative === true) btn.classList.remove('hidden');
-                else if (window.isPlatformRepresentative === false) btn.classList.add('hidden');
-                else setTimeout(gate, 400);
-              })();
-            })();
-            </script>
-          </div>
-
-          <div id="subtab-company-accounts" class="sub-panel">
-            <div class="set-head-row">
-              <h3 class="set-h3" style="margin:0">Company accounts</h3>
-              <button type="button" class="btn-secondary" id="company-accounts-refresh" style="padding:0.4rem 0.8rem;border-radius:8px">Refresh</button>
-            </div>
-            <p class="set-desc">Representative only. Deactivating a company immediately signs out its users and blocks sign-in and company access, while preserving all data. Branch companies are grouped under their institution.</p>
-            <div id="company-accounts-list"><p class="muted">Loading…</p></div>
-            <script>
-            (function () {
-              var box = document.getElementById('company-accounts-list');
-              var btn = document.getElementById('subtab-btn-company-accounts');
-              function escAcct(s) {
-                return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
-                  .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-              }
-              function fmtAcct(iso) {
-                if (!iso) return '';
-                var d = new Date(iso);
-                return isNaN(d.getTime()) ? '' : d.toLocaleString(undefined, {
-                  month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit'
-                });
-              }
-              function statusLabel(row) {
-                return {
-                  active: 'Active',
-                  deactivated: 'Deactivated',
-                  pending: 'Approval pending',
-                  rejected: 'Not approved'
-                }[row.status] || row.status;
-              }
-              function companyRow(row) {
-                var contact = [row.contactName, row.contactEmail].filter(Boolean).join(' · ');
-                var audit = [];
-                if (row.deactivatedAt) audit.push('Deactivated ' + fmtAcct(row.deactivatedAt) + (row.deactivatedByName ? ' by ' + row.deactivatedByName : ''));
-                if (row.reactivatedAt) audit.push('Reactivated ' + fmtAcct(row.reactivatedAt) + (row.reactivatedByName ? ' by ' + row.reactivatedByName : ''));
-                var meta = [
-                  row.branchKind === 'main' ? 'Main branch' : (row.institutionId ? 'Branch' : ''),
-                  contact,
-                  row.createdAt ? 'Created ' + fmtAcct(row.createdAt) : '',
-                  row.lastLoginAt ? 'Last login ' + fmtAcct(row.lastLoginAt) : 'No successful login recorded',
-                  audit.join(' · ')
-                ].filter(Boolean).join(' · ');
-                var action = '';
-                if (row.status === 'active') {
-                  var own = row.id === window.qsCompanyId;
-                  action = '<button type="button" class="btn-danger" data-company-account-action="deactivate" data-company-id="' + escAcct(row.id) + '" data-company-name="' + escAcct(row.name) + '" data-branch-kind="' + escAcct(row.branchKind || '') + '"' + (own ? ' disabled title="You cannot deactivate your own company"' : '') + ' style="padding:0.4rem 0.8rem;border-radius:8px">Deactivate</button>' +
-                    (own ? '<div style="font-size:0.8rem;color:var(--dim)">Your company</div>' : '');
-                } else if (row.status === 'deactivated') {
-                  action = '<button type="button" class="btn" data-company-account-action="reactivate" data-company-id="' + escAcct(row.id) + '" data-company-name="' + escAcct(row.name) + '" style="padding:0.4rem 0.8rem;border-radius:8px">Reactivate</button>';
-                } else if (row.status === 'pending') {
-                  action = '<span style="font-size:0.85rem;color:var(--dim)">Use Company approvals</span>';
-                }
-                return '<div class="set-row" style="align-items:flex-start">' +
-                  '<div class="set-row-name"><strong>' + escAcct(row.name) + '</strong> ' +
-                  '<span class="warn-badge" style="' + (row.status === 'active'
-                    ? 'background:#e6f7f0;color:#137f72'
-                    : row.status === 'deactivated'
-                      ? 'background:#fef2f2;color:#991b1b'
-                      : 'background:#fff7e6;color:#8a5a00') + '">' + escAcct(statusLabel(row)) + '</span>' +
-                  (meta ? '<div style="font-size:0.85rem;color:var(--dim)">' + escAcct(meta) + '</div>' : '') +
-                  '</div><span style="text-align:right">' + action + '</span></div>';
-              }
-              function act(url, message, success, button) {
-                if (!window.confirm(message)) return;
-                button.disabled = true;
-                api(url, { method: 'POST' }).then(function (r) {
-                  if (r.ok) {
-                    pageSuccess(success);
-                    load();
-                  } else {
-                    button.disabled = false;
-                    pageError((r.data && r.data.error) || 'Could not update that company account.');
-                  }
-                }).catch(function () {
-                  button.disabled = false;
-                  pageError('Could not update that company account.');
-                });
-              }
-              function load() {
-                box.innerHTML = '<p class="muted">Loading…</p>';
-                api('/api/auth/company-accounts').then(function (r) {
-                  if (!r.ok) {
-                    box.innerHTML = '<p class="muted">' + escAcct((r.data && r.data.error) || 'Company accounts are available only to the designated representative.') + '</p>';
-                    return;
-                  }
-                  var rows = r.data.companies || [];
-                  if (!rows.length) {
-                    box.innerHTML = '<p class="muted">No companies found.</p>';
-                    return;
-                  }
-                  var institutions = {};
-                  var standalone = [];
-                  rows.forEach(function (row) {
-                    if (row.institutionId) {
-                      if (!institutions[row.institutionId]) {
-                        institutions[row.institutionId] = {
-                          id: row.institutionId,
-                          name: row.institutionName || 'Institution',
-                          rows: []
-                        };
-                      }
-                      institutions[row.institutionId].rows.push(row);
-                    } else {
-                      standalone.push(row);
-                    }
-                  });
-                  var html = standalone.map(companyRow).join('');
-                  Object.keys(institutions).forEach(function (id) {
-                    var group = institutions[id];
-                    var ownInstitution = group.rows.some(function (row) { return row.id === window.qsCompanyId; });
-                    var hasActive = group.rows.some(function (row) { return row.status === 'active'; });
-                    var hasDeactivated = group.rows.some(function (row) { return row.status === 'deactivated'; });
-                    var first = group.rows[0] || {};
-                    var audit = [];
-                    if (first.institutionDeactivatedAt) audit.push('Whole institution deactivated ' + fmtAcct(first.institutionDeactivatedAt) + (first.institutionDeactivatedByName ? ' by ' + first.institutionDeactivatedByName : ''));
-                    if (first.institutionReactivatedAt) audit.push('Whole institution reactivated ' + fmtAcct(first.institutionReactivatedAt) + (first.institutionReactivatedByName ? ' by ' + first.institutionReactivatedByName : ''));
-                    html += '<div style="margin-top:1rem;padding-top:0.8rem;border-top:1px solid var(--border)">' +
-                      '<div class="set-row" style="align-items:flex-start"><div class="set-row-name"><strong>' + escAcct(group.name) + '</strong>' +
-                      '<div style="font-size:0.85rem;color:var(--dim)">Institution · ' + group.rows.length + ' linked ' + (group.rows.length === 1 ? 'branch' : 'branches') + (audit.length ? ' · ' + escAcct(audit.join(' · ')) : '') + '</div>' +
-                      '<div style="font-size:0.85rem;color:var(--dim)">Deactivating only the main branch leaves other branches active, but the institution admin cannot sign in, switch branches, or manage the institution until the main branch is reactivated.</div></div>' +
-                      '<span style="display:flex;gap:0.45rem;flex-wrap:wrap;justify-content:flex-end">' +
-                      (hasActive ? '<button type="button" class="btn-danger" data-institution-account-action="deactivate" data-institution-id="' + escAcct(group.id) + '" data-institution-name="' + escAcct(group.name) + '"' + (ownInstitution ? ' disabled title="You cannot deactivate your own institution"' : '') + ' style="padding:0.4rem 0.8rem;border-radius:8px">Deactivate whole institution</button>' : '') +
-                      (hasDeactivated ? '<button type="button" class="btn" data-institution-account-action="reactivate" data-institution-id="' + escAcct(group.id) + '" data-institution-name="' + escAcct(group.name) + '" style="padding:0.4rem 0.8rem;border-radius:8px">Reactivate whole institution</button>' : '') +
-                      (ownInstitution ? '<div style="font-size:0.8rem;color:var(--dim);width:100%;text-align:right">Your institution</div>' : '') +
-                      '</span></div>' +
-                      group.rows.map(companyRow).join('') +
-                      '</div>';
-                  });
-                  box.innerHTML = html;
-                  box.querySelectorAll('[data-company-account-action]').forEach(function (button) {
-                    button.addEventListener('click', function () {
-                      var action = button.getAttribute('data-company-account-action');
-                      var name = button.getAttribute('data-company-name');
-                      var message = action === 'deactivate'
-                        ? 'Deactivate ' + name + '? Its users will be signed out immediately and cannot sign in until it is reactivated. All data will be preserved.' +
-                          (button.getAttribute('data-branch-kind') === 'main'
-                            ? ' Other branches will remain active, but the institution admin cannot sign in, switch branches, or manage the institution until this main branch is reactivated.'
-                            : '')
-                        : 'Reactivate ' + name + '? Its users will be able to sign in again.';
-                      act(
-                        '/api/auth/company-accounts/' + encodeURIComponent(button.getAttribute('data-company-id')) + '/' + action,
-                        message,
-                        action === 'deactivate' ? 'Company deactivated.' : 'Company reactivated.',
-                        button
-                      );
-                    });
-                  });
-                  box.querySelectorAll('[data-institution-account-action]').forEach(function (button) {
-                    button.addEventListener('click', function () {
-                      var action = button.getAttribute('data-institution-account-action');
-                      var name = button.getAttribute('data-institution-name');
-                      var message = action === 'deactivate'
-                        ? 'Deactivate the whole ' + name + ' institution, including its main branch and every linked branch? Their users and viewing sessions will be signed out immediately. All data will be preserved.'
-                        : 'Reactivate the whole ' + name + ' institution, including every deactivated linked branch?';
-                      act(
-                        '/api/auth/company-accounts/institutions/' + encodeURIComponent(button.getAttribute('data-institution-id')) + '/' + action,
-                        message,
-                        action === 'deactivate' ? 'Institution deactivated.' : 'Institution reactivated.',
-                        button
-                      );
-                    });
-                  });
-                }).catch(function () {
-                  box.innerHTML = '<p class="muted">Could not load company accounts.</p>';
-                });
-              }
-              window.qsLoadCompanyAccounts = load;
-              btn.addEventListener('click', load);
-              document.getElementById('company-accounts-refresh').addEventListener('click', load);
-              (function gate() {
-                if (window.isPlatformRepresentative === true) btn.classList.remove('hidden');
-                else if (window.isPlatformRepresentative === false) btn.classList.add('hidden');
                 else setTimeout(gate, 400);
               })();
             })();
@@ -31078,8 +30804,6 @@ window.qsNpOfferSend = function (btn) {
         if (tabId === 'settings' && subtabId === 'dashboards' && window.qsLoadDashboardsSettings) window.qsLoadDashboardsSettings();
         if (tabId === 'settings' && subtabId === 'meetings' && window.qsLoadMeetingSettings) window.qsLoadMeetingSettings();
         if (tabId === 'settings' && subtabId === 'login-activity' && window.qsLoadLoginActivity) window.qsLoadLoginActivity();
-        if (tabId === 'settings' && subtabId === 'company-approvals' && window.qsLoadCompanyApprovals) window.qsLoadCompanyApprovals();
-        if (tabId === 'settings' && subtabId === 'company-accounts' && window.qsLoadCompanyAccounts) window.qsLoadCompanyAccounts();
         if (tabId === 'settings' && subtabId === 'inbox') { var ib = document.querySelector('[data-subtab="inbox"]'); if (ib) ib.click(); }
         // Keep the active section pill visible in the scrollable band.
         if (tabId === 'settings') { try { var ab = document.querySelector('#tab-settings .set-band .subtab-btn.active'); if (ab && ab.scrollIntoView) ab.scrollIntoView({ inline: 'center', block: 'nearest' }); } catch (e) {} }
@@ -31628,7 +31352,6 @@ window.qsNpOfferSend = function (btn) {
       var role = r.data.user.role;
       window.isOwner = (role === 'owner');
       window.currentRole = role;
-      window.isPlatformRepresentative = r.data.isPlatformRepresentative === true;
       window.qsUserName = r.data.user.name || '';
       if (window.qsRefreshDashboardNav) window.qsRefreshDashboardNav();
       // Apply company name + personal appearance immediately on login.
@@ -32576,7 +32299,7 @@ window.qsNpOfferSend = function (btn) {
     } else if (link === 'schedule') {
       if (window.qsSetAppView) window.qsSetAppView('admin');
       window.location.hash = 'schedule';
-    } else if (link === 'settings/login-activity' || link === 'settings/company-approvals' || link === 'settings/company-accounts') {
+    } else if (link === 'settings/login-activity') {
       if (window.qsSetAppView) window.qsSetAppView('admin');
       window.location.hash = link;
     } else if (link === 'tools/access') {
