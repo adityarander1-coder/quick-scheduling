@@ -9,6 +9,10 @@ import { query } from '../db';
 import { passwordPolicyError, setSession } from './auth';
 import { publicProfile } from './users';
 import { hashToken } from '../util/invites';
+import {
+  companyApprovalBlockedMessage,
+  recordLoginActivity,
+} from '../util/loginActivity.js';
 
 const router = Router();
 
@@ -38,7 +42,9 @@ router.get('/info', publicLimit(30), async (req: Request, res: Response) => {
     }
     const { rows } = await query(
       `SELECT i.used_at, i.expires_at, u.first_name, u.last_name, u.name, u.is_active,
-              c.id AS company_id, c.name AS company_name
+              c.id AS company_id, c.name AS company_name,
+              COALESCE(c.approval_status, 'approved') AS approval_status,
+              COALESCE(c.account_status, 'active') AS account_status
        FROM invites i
        JOIN users u ON u.id = i.user_id
        JOIN companies c ON c.id = i.company_id
@@ -59,6 +65,8 @@ router.get('/info', publicLimit(30), async (req: Request, res: Response) => {
     const last = inv.last_name ?? '';
     res.json({
       companyName: inv.company_name,
+      approvalStatus: inv.account_status === 'deactivated' ? 'deactivated' : inv.approval_status,
+      accountStatus: inv.account_status,
       firstName: first,
       lastName: last,
       name: [first, last].filter(Boolean).join(' ') || inv.name,
@@ -88,7 +96,9 @@ router.post('/accept', publicLimit(10), async (req: Request, res: Response) => {
               u.id AS user_id, u.company_id, u.role, u.is_active,
               u.first_name, u.last_name, u.name, u.nickname, u.email, u.phone,
               u.department_id, u.job_role, u.end_date,
-              c.name AS company_name
+              c.name AS company_name,
+              COALESCE(c.approval_status, 'approved') AS approval_status,
+              COALESCE(c.account_status, 'active') AS account_status
        FROM invites i
        JOIN users u ON u.id = i.user_id
        JOIN companies c ON c.id = i.company_id
@@ -105,11 +115,38 @@ router.post('/accept', publicLimit(10), async (req: Request, res: Response) => {
       res.status(400).json({ error: INVALID_MSG });
       return;
     }
+    if (inv.approval_status !== 'approved' || inv.account_status === 'deactivated') {
+      const accessStatus = inv.account_status === 'deactivated' ? 'deactivated' : inv.approval_status;
+      await recordLoginActivity(req, {
+        companyId: inv.company_id,
+        userId: inv.user_id,
+        userName: inv.name,
+        attemptedEmail: inv.email,
+        outcome: 'failure',
+        failureReason: accessStatus === 'deactivated' ? 'company_deactivated' : accessStatus === 'rejected' ? 'company_rejected' : 'company_pending',
+        source: 'invite_accept',
+      });
+      res.status(403).json({
+        error: companyApprovalBlockedMessage(accessStatus),
+        approvalStatus: accessStatus,
+        accountStatus: inv.account_status,
+      });
+      return;
+    }
     const passwordHash = await bcrypt.hash(String(password), BCRYPT_COST);
     await query('UPDATE invites SET used_at = now() WHERE id = $1', [inv.invite_id]);
     await query('UPDATE users SET password_hash = $1 WHERE id = $2', [passwordHash, inv.user_id]);
+    await query(`DELETE FROM sessions WHERE sess ->> 'userId' = $1`, [inv.user_id]);
 
     await setSession(req, inv.user_id, inv.company_id, inv.role);
+    await recordLoginActivity(req, {
+      companyId: inv.company_id,
+      userId: inv.user_id,
+      userName: inv.name,
+      attemptedEmail: inv.email,
+      outcome: 'success',
+      source: 'invite_accept',
+    });
     res.json({
       user: publicProfile({
         id: inv.user_id,

@@ -19,6 +19,11 @@ import {
 } from '../util/institutions';
 import { getShiftsForRange } from '../util/shiftRange';
 import { loadTimedShifts, getShiftTypeTimes } from '../util/shiftConflicts';
+import {
+  companyApprovalBlockedMessage,
+  getCompanyAccessStatus,
+  recordLoginActivity,
+} from '../util/loginActivity.js';
 
 const router = Router();
 
@@ -249,6 +254,16 @@ async function decideJoinRequest(req: Request, res: Response, approve: boolean) 
     res.status(409).json({ error: 'That request was already decided.' });
     return;
   }
+  if (approve && jr.requestingCompanyId) {
+    const approvalStatus = await getCompanyAccessStatus(jr.requestingCompanyId);
+    if (approvalStatus && approvalStatus !== 'approved') {
+      res.status(409).json({
+        error: approvalStatus === 'deactivated' ? 'That company is deactivated.' : 'That company is still waiting for Quick Scheduling representative approval.',
+        approvalStatus,
+      });
+      return;
+    }
+  }
   await query(
     `UPDATE institution_join_requests SET status = $1, decided_by = $2, decided_at = now() WHERE id = $3`,
     [approve ? 'approved' : 'rejected', req.session.userId!, jr.id]
@@ -388,11 +403,25 @@ router.post('/switch', requireRole('owner'), async (req: Request, res: Response)
     }
     const home = await homeCompany(req);
     const { rows } = await query(
-      'SELECT company_id AS "companyId" FROM institution_branches WHERE institution_id = $1 AND company_id = $2',
+      `SELECT ib.company_id AS "companyId",
+              COALESCE(c.approval_status, 'approved') AS "approvalStatus",
+              COALESCE(c.account_status, 'active') AS "accountStatus"
+         FROM institution_branches ib
+         JOIN companies c ON c.id = ib.company_id
+        WHERE ib.institution_id = $1 AND ib.company_id = $2`,
       [institutionId, target]
     );
     if (!rows.length) {
       res.status(404).json({ error: 'That branch is not part of this institution.' });
+      return;
+    }
+    if (target !== home && (rows[0].approvalStatus !== 'approved' || rows[0].accountStatus === 'deactivated')) {
+      const accessStatus = rows[0].accountStatus === 'deactivated' ? 'deactivated' : rows[0].approvalStatus;
+      res.status(403).json({
+        error: companyApprovalBlockedMessage(accessStatus),
+        approvalStatus: accessStatus,
+        accountStatus: rows[0].accountStatus,
+      });
       return;
     }
     if (target === home) {
@@ -432,8 +461,14 @@ const INVALID_INVITE = 'This invite link is invalid or has expired.';
 async function loadBranchInvite(token: string) {
   const { rows } = await query(
     `SELECT bi.id, bi.branch_name AS "branchName", bi.email, bi.used_at AS "usedAt",
-            bi.expires_at AS "expiresAt", i.legal_name AS "legalName"
-     FROM branch_invites bi JOIN institutions i ON i.id = bi.institution_id
+            bi.expires_at AS "expiresAt", i.legal_name AS "legalName",
+            COALESCE(main_company.approval_status, 'approved') AS "mainApprovalStatus",
+            COALESCE(main_company.account_status, 'active') AS "mainAccountStatus"
+     FROM branch_invites bi
+     JOIN institutions i ON i.id = bi.institution_id
+     LEFT JOIN institution_branches main_branch
+       ON main_branch.institution_id = i.id AND main_branch.kind = 'main'
+     LEFT JOIN companies main_company ON main_company.id = main_branch.company_id
      WHERE bi.token_hash = $1`,
     [hashToken(token)]
   );
@@ -447,6 +482,15 @@ router.get('/branch-invite/info', publicLimit(30), async (req: Request, res: Res
     const inv = await loadBranchInvite(String(req.query.token ?? ''));
     if (!inv) {
       res.status(400).json({ error: INVALID_INVITE });
+      return;
+    }
+    if (inv.mainApprovalStatus !== 'approved' || inv.mainAccountStatus === 'deactivated') {
+      const accessStatus = inv.mainAccountStatus === 'deactivated' ? 'deactivated' : inv.mainApprovalStatus;
+      res.status(403).json({
+        error: companyApprovalBlockedMessage(accessStatus),
+        approvalStatus: accessStatus,
+        accountStatus: inv.mainAccountStatus,
+      });
       return;
     }
     res.json({ branchName: inv.branchName, legalName: inv.legalName, email: inv.email });
@@ -476,6 +520,21 @@ router.post('/branch-invite/accept', publicLimit(10), async (req: Request, res: 
       res.status(400).json({ error: INVALID_INVITE });
       return;
     }
+    if (inv.mainApprovalStatus !== 'approved' || inv.mainAccountStatus === 'deactivated') {
+      const accessStatus = inv.mainAccountStatus === 'deactivated' ? 'deactivated' : inv.mainApprovalStatus;
+      await recordLoginActivity(req, {
+        attemptedEmail: inv.email,
+        outcome: 'failure',
+        failureReason: accessStatus === 'deactivated' ? 'company_deactivated' : accessStatus === 'rejected' ? 'company_rejected' : 'company_pending',
+        source: 'branch_invite_accept',
+      });
+      res.status(403).json({
+        error: companyApprovalBlockedMessage(accessStatus),
+        approvalStatus: accessStatus,
+        accountStatus: inv.mainAccountStatus,
+      });
+      return;
+    }
     const existing = await query('SELECT id FROM users WHERE lower(email) = lower($1)', [inv.email]);
     if (existing.rowCount > 0) {
       res.status(409).json({ error: 'An account with that email already exists — sign in instead, then ask the institution admin to re-send the invite.' });
@@ -499,8 +558,9 @@ router.post('/branch-invite/accept', publicLimit(10), async (req: Request, res: 
     const userId = crypto.randomUUID();
     const nameSplit = splitName(String(name));
     await query(
-      `INSERT INTO companies (id, name, billing_status, trial_ends_at, industry, address, timezone)
-       VALUES ($1, $2, 'trial', now() + interval '30 days', $3, $4, $5)`,
+      `INSERT INTO companies
+         (id, name, billing_status, trial_ends_at, industry, address, timezone, approval_status)
+       VALUES ($1, $2, 'trial', now() + interval '30 days', $3, $4, $5, 'approved')`,
       [companyId, inv.branchName, mainRows[0]?.industry || 'other',
        String(address || '').trim() || null, String(timezone || '').trim() || null]
     );
@@ -524,9 +584,17 @@ router.post('/branch-invite/accept', publicLimit(10), async (req: Request, res: 
       [companyId, inviteId]
     );
     await setSession(req, userId, companyId, 'owner');
+    await recordLoginActivity(req, {
+      companyId,
+      userId,
+      userName: joinName(nameSplit.first, nameSplit.last),
+      attemptedEmail: inv.email,
+      outcome: 'success',
+      source: 'branch_invite_accept',
+    });
     res.status(201).json({
       ok: true,
-      company: { id: companyId, name: inv.branchName },
+      company: { id: companyId, name: inv.branchName, approvalStatus: 'approved' },
       institution: { id: institutionId, legalName: inv.legalName },
     });
   } catch (err) {

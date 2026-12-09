@@ -109,8 +109,18 @@
           showInvalid();
           return;
         }
-        document.getElementById('welcome').textContent =
-          'Hi ' + result.data.name + ' — set a password to join ' + result.data.companyName + '.';
+        if (result.data.approvalStatus && result.data.approvalStatus !== 'approved') {
+          document.getElementById('welcome').textContent =
+            result.data.approvalStatus === 'deactivated'
+              ? result.data.companyName + ' has been deactivated, so this invite cannot be used unless the company is reactivated.'
+              : result.data.approvalStatus === 'rejected'
+                ? result.data.companyName + ' was not approved for Quick Scheduling, so this invite cannot be used.'
+                : result.data.companyName + ' is waiting for approval from a Quick Scheduling representative. Please try this invite again after the company is approved.';
+          document.getElementById('accept-form').classList.add('hidden');
+        } else {
+          document.getElementById('welcome').textContent =
+            'Hi ' + result.data.name + ' — set a password to join ' + result.data.companyName + '.';
+        }
         wrapEl.classList.remove('hidden');
       }).catch(function () {
         showInvalid();

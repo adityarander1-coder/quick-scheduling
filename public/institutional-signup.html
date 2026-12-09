@@ -64,7 +64,7 @@
 <header>
   <div class="wordmark">Quick Scheduling</div>
   <h1>Institutional plan — <span class="price">$299/month</span></h1>
-  <p>25 departments included · invoice billing · 30-day free trial</p>
+  <p>25 departments included · invoice billing · representative approval required · 30-day free trial after approval</p>
 </header>
 <main>
   <div class="card">
@@ -155,8 +155,8 @@
         <input type="email" id="f-ap" placeholder="ap@stmaryhealth.org" autocomplete="email">
       </div>
 
-      <button class="submit" type="submit" id="submit">Start 30-day trial</button>
-      <div class="smallprint">No card needed — institutions are invoiced. We'll collect PO and tax-exemption details with you at kickoff.</div>
+      <button class="submit" type="submit" id="submit">Request approval</button>
+      <div class="smallprint">A Quick Scheduling representative must approve the company before sign-in. No card is collected now; institutions are invoiced after approval and kickoff.</div>
     </form>
   </div>
   <div style="text-align:center;margin-top:1rem;font-size:13.5px">
@@ -226,15 +226,16 @@
           showError((result.data && result.data.error) || 'Sign up failed. Please try again.');
           return;
         }
+        form.classList.add('hidden');
+        var pendingMessage = (result.data && result.data.message) ||
+          'Approval pending. Your company is waiting for approval from a Quick Scheduling representative. You will be able to sign in after it is approved.';
         if (mode === 'joining') {
-          form.classList.add('hidden');
-          doneBox.innerHTML = result.data.joinRequest && result.data.joinRequest.matched
-            ? 'Your account is ready, and your request to join <strong>' + institutionName.replace(/</g, '&lt;') + '</strong> was sent to the institution admin. You\u2019ll be linked as a branch as soon as they approve it — until then, your account works on its own. <a href="/app.html">Continue to Quick Scheduling →</a>'
-            : 'Your account is ready. We couldn\u2019t find an institution with that exact name, so your request is saved — ask the institution admin to check the name, or contact us and we\u2019ll link you. <a href="/app.html">Continue to Quick Scheduling →</a>';
-          doneBox.classList.remove('hidden');
-        } else {
-          window.location.href = '/app.html';
+          pendingMessage += result.data.joinRequest && result.data.joinRequest.matched
+            ? ' Your request to join ' + institutionName + ' was also sent to the institution admin.'
+            : ' We could not find an institution with that exact name, so the join request is saved for review.';
         }
+        doneBox.textContent = pendingMessage;
+        doneBox.classList.remove('hidden');
       }).catch(function () {
         submitBtn.disabled = false;
         showError('Network error. Please check your connection and try again.');

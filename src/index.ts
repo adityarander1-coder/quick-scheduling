@@ -30,6 +30,7 @@ import inboundRouter from './routes/inbound';
 import { calendarFeedMeRouter, calendarFeedPublicRouter } from './routes/calendarFeed';
 import { billingRouter, handleBillingWebhook, startBillingSync } from './routes/billing';
 import { billingWriteGate } from './middleware/billing';
+import { companyApprovalGate } from './middleware/companyApproval';
 
 const app = express();
 
@@ -80,6 +81,11 @@ app.use('/api/auth', authRouter);
 // In-app mailbox webhook: provider secret, not a user session — mounted
 // before the billing write gate so inbound mail is never blocked by it.
 app.use('/api/inbound', inboundRouter);
+// Company approval gate: a pre-existing session for a pending/rejected
+// company cannot use the workspace. Auth and inbound webhooks above remain
+// reachable; the gate itself exempts auth status/logout, representative
+// approvals, representative bell reads, and switching back home.
+app.use('/api', companyApprovalGate);
 // Billing write gate: blocks POST/PUT/PATCH/DELETE for read_only, suspended,
 // canceled, or trial-expired-without-card companies. Reads always pass.
 app.use('/api', billingWriteGate);

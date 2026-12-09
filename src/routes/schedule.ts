@@ -52,6 +52,11 @@ import {
   getRoomSyncState, hasSyncedRooms, maybeLazySyncRooms, RoomProvider,
 } from '../util/roomProviders.js';
 import { getIntegration } from '../util/meetingProviders.js';
+import {
+  companyApprovalBlockedMessage,
+  getCompanyAccessStatus,
+  recordLoginActivity,
+} from '../util/loginActivity.js';
 
 const router = Router();
 
@@ -14153,6 +14158,12 @@ async function handlePlanApprove(req: Request, res: Response) {
       const when = plan.decided_at ? ` on ${new Date(plan.decided_at).toLocaleString()}` : '';
       return res.send(`<h1>Already ${escHtml(plan.status)}</h1><p>This plan was already ${escHtml(plan.status)}${escHtml(when)}. No further action needed.</p>`);
     }
+    const approvalStatus = await getCompanyAccessStatus(plan.company_id);
+    if (approvalStatus && approvalStatus !== 'approved') {
+      return res.status(403).send(
+        `<h1>Company access unavailable</h1><p>${escHtml(companyApprovalBlockedMessage(approvalStatus))}</p>`
+      );
+    }
     if (decidedBy === null) {
       // Plan-level (shared) link: department access check — the approver
       // must be logged in and have edit access to all departments
@@ -14320,16 +14331,40 @@ router.post('/plans/approve/:token', urlencoded({ extended: false }), loginLimit
     const email = String((req.body as any)?.email || '').trim();
     const password = String((req.body as any)?.password || '');
     const bad = () => res.send(planLoginPageHtml(req.originalUrl, plan.plan_summary, 'Email or password is incorrect.'));
-    if (!email || !password) { bad(); return; }
+    if (!email || !password) {
+      await recordLoginActivity(req, {
+        companyId: plan.company_id,
+        attemptedEmail: email,
+        outcome: 'failure',
+        failureReason: 'missing_credentials',
+        source: 'plan_approval_login',
+      });
+      bad();
+      return;
+    }
     const { rows: urows } = await query(
-      `SELECT id, company_id, role, is_active, password_hash FROM users WHERE company_id = $1 AND lower(email) = lower($2)`,
+      `SELECT id, company_id, name, email, role, is_active, password_hash
+         FROM users WHERE company_id = $1 AND lower(email) = lower($2)`,
       [plan.company_id, email]
     );
     const matches: any[] = [];
     for (const row of urows) {
       if (row.password_hash && (await bcrypt.compare(password, row.password_hash))) matches.push(row);
     }
-    if (!matches.length) { bad(); return; }
+    if (!matches.length) {
+      const only = urows.length === 1 ? urows[0] : null;
+      await recordLoginActivity(req, {
+        companyId: plan.company_id,
+        userId: only?.id || null,
+        userName: only?.name || null,
+        attemptedEmail: email,
+        outcome: 'failure',
+        failureReason: only ? 'invalid_password' : 'invalid_credentials',
+        source: 'plan_approval_login',
+      });
+      bad();
+      return;
+    }
     const roleRank = (r: string) => (r === 'owner' ? 0 : r === 'scheduler' ? 1 : 2);
     matches.sort((a, b) => {
       const activeDiff = Number(b.is_active ?? true) - Number(a.is_active ?? true);
@@ -14338,10 +14373,42 @@ router.post('/plans/approve/:token', urlencoded({ extended: false }), loginLimit
     });
     const user = matches[0];
     if (!user.is_active) {
+      await recordLoginActivity(req, {
+        companyId: user.company_id,
+        userId: user.id,
+        userName: user.name,
+        attemptedEmail: email,
+        outcome: 'failure',
+        failureReason: 'account_inactive',
+        source: 'plan_approval_login',
+      });
       res.send(planLoginPageHtml(req.originalUrl, plan.plan_summary, 'This account has been deactivated. Contact your administrator.'));
       return;
     }
+    const approvalStatus = await getCompanyAccessStatus(plan.company_id);
+    if (approvalStatus && approvalStatus !== 'approved') {
+      await recordLoginActivity(req, {
+        companyId: user.company_id,
+        userId: user.id,
+        userName: user.name,
+        attemptedEmail: email,
+        outcome: 'failure',
+        failureReason: approvalStatus === 'deactivated' ? 'company_deactivated' : approvalStatus === 'rejected' ? 'company_rejected' : 'company_pending',
+        source: 'plan_approval_login',
+      });
+      return res.status(403).send(
+        `<h1>Company access unavailable</h1><p>${escHtml(companyApprovalBlockedMessage(approvalStatus))}</p>`
+      );
+    }
     await setSession(req, user.id, user.company_id, user.role);
+    await recordLoginActivity(req, {
+      companyId: user.company_id,
+      userId: user.id,
+      userName: user.name,
+      attemptedEmail: email,
+      outcome: 'success',
+      source: 'plan_approval_login',
+    });
     return handlePlanApprove(req, res);
   } catch (err: any) {
     console.error('[schedule] email approve sign-in failed:', err);
@@ -14357,7 +14424,7 @@ router.post('/plans/approve/:token', urlencoded({ extended: false }), loginLimit
 router.get('/plans/reject/:token', async (req: Request, res: Response) => {
   try {
     const { rows: trows } = await query(
-      `SELECT p.id, p.status, p.plan_summary, p.source_from, p.source_cc, pat.user_id AS rejecter_id
+      `SELECT p.id, p.company_id, p.status, p.plan_summary, p.source_from, p.source_cc, pat.user_id AS rejecter_id
        FROM plan_approver_tokens pat
        JOIN schedule_plans p ON p.id = pat.plan_id
        WHERE pat.reject_token = $1`,
@@ -14370,13 +14437,19 @@ router.get('/plans/reject/:token', async (req: Request, res: Response) => {
       rejecterId = trows[0].rejecter_id;
     } else {
       const { rows } = await query(
-        `SELECT id, status, plan_summary, source_from, source_cc FROM schedule_plans WHERE reject_token = $1`,
+        `SELECT id, company_id, status, plan_summary, source_from, source_cc FROM schedule_plans WHERE reject_token = $1`,
         [req.params.token]
       );
       if (!rows.length) return res.status(404).send('<h1>Link expired or invalid</h1>');
       plan = rows[0];
     }
     if (plan.status !== 'pending') return res.send(`<h1>Already ${plan.status}</h1>`);
+    const approvalStatus = await getCompanyAccessStatus(plan.company_id);
+    if (approvalStatus && approvalStatus !== 'approved') {
+      return res.status(403).send(
+        `<h1>Company access unavailable</h1><p>${escHtml(companyApprovalBlockedMessage(approvalStatus))}</p>`
+      );
+    }
     if (rejecterId) {
       await query(`UPDATE schedule_plans SET status = 'rejected', decided_at = now(), decided_by = $2 WHERE id = $1`, [plan.id, rejecterId]);
     } else {

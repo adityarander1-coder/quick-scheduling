@@ -7,10 +7,19 @@ import { rateLimit } from 'express-rate-limit';
 import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { query } from '../db';
-import { requireAuth, Role } from '../middleware/auth';
+import { requireAuth, requireRole, Role } from '../middleware/auth';
 import { splitName, joinName } from '../util/names';
 import { getDepartmentAccess, DepartmentAccess } from '../util/departmentAccess';
 import { getBranchLink } from '../util/institutions';
+import {
+  companyApprovalBlockedMessage,
+  getCompanyAccessStatus,
+  isPlatformRepresentativeEmail,
+  notifyRepresentativesOfPendingCompany,
+  recordLoginActivity,
+  requirePlatformRepresentative,
+} from '../util/loginActivity.js';
+import { notify } from '../util/notify.js';
 
 const router = Router();
 
@@ -128,9 +137,11 @@ export function setSession(req: Request, userId: string, companyId: string, role
 }
 
 async function loadUserAndCompany(userId: string) {
-  const { rows } = await query<DbUser & { company_name: string }>(
+  const { rows } = await query<DbUser & { company_name: string; approval_status: string; account_status: string }>(
     `SELECT u.id, u.company_id, u.first_name, u.last_name, u.name, u.nickname, u.email, u.alt_email, u.phone, u.department_id,
-            u.job_role, u.job_role_id, u.end_date, u.is_active, u.role, u.profile_color, c.name AS company_name
+            u.job_role, u.job_role_id, u.end_date, u.is_active, u.role, u.profile_color, c.name AS company_name,
+            COALESCE(c.approval_status, 'approved') AS approval_status,
+            COALESCE(c.account_status, 'active') AS account_status
      FROM users u JOIN companies c ON c.id = u.company_id
      WHERE u.id = $1`,
     [userId]
@@ -139,11 +150,15 @@ async function loadUserAndCompany(userId: string) {
   const u = rows[0];
   return {
     user: publicUser(u),
-    company: { id: u.company_id, name: u.company_name },
+    company: { id: u.company_id, name: u.company_name, approvalStatus: u.approval_status, accountStatus: u.account_status },
+    isPlatformRepresentative: isPlatformRepresentativeEmail(u.email),
   };
 }
 
-// POST /api/auth/signup — creates company + first owner user, starts a session.
+// POST /api/auth/signup — creates a pending company + first owner user.
+// While testing, a Quick Scheduling representative must approve the company
+// before anyone can enter it, so signup deliberately starts no session and
+// does not start the trial clock.
 router.post('/signup', signupLimiter, async (req: Request, res: Response) => {
   try {
     const { companyName, contactName, email, password, industry } = req.body ?? {};
@@ -177,7 +192,9 @@ router.post('/signup', signupLimiter, async (req: Request, res: Response) => {
     const cleanIndustry = validIndustries.includes(String(industry)) ? String(industry) : 'other';
 
     await query(
-      `INSERT INTO companies (id, name, billing_status, trial_ends_at, industry) VALUES ($1, $2, 'trial', now() + interval '30 days', $3)`,
+      `INSERT INTO companies
+         (id, name, billing_status, trial_ends_at, industry, approval_status, approval_requested_at)
+       VALUES ($1, $2, 'trial', NULL, $3, 'pending', now())`,
       [companyId, String(companyName).trim(), cleanIndustry]
     );
     await query(
@@ -199,18 +216,19 @@ router.post('/signup', signupLimiter, async (req: Request, res: Response) => {
       [companyId, 'Calendars', userId]
     );
 
-    await setSession(req, userId, companyId, 'owner');
+    await notifyRepresentativesOfPendingCompany({
+      companyId,
+      companyName: String(companyName).trim(),
+      contactName: joinName(nameSplit.first, nameSplit.last),
+      contactEmail: cleanEmail,
+    });
 
     res.status(201).json({
-      user: publicUser({
-        id: userId,
-        first_name: nameSplit.first,
-        last_name: nameSplit.last,
-        name: joinName(nameSplit.first, nameSplit.last),
-        email: cleanEmail,
-        role: 'owner',
-      }),
-      company: { id: companyId, name: String(companyName).trim() },
+      ok: true,
+      approvalStatus: 'pending',
+      message:
+        'Your company is waiting for approval from a Quick Scheduling representative. You will be able to sign in after it is approved.',
+      company: { id: companyId, name: String(companyName).trim(), approvalStatus: 'pending' },
     });
   } catch (err) {
     console.error('[auth] signup failed:', err);
@@ -274,8 +292,10 @@ router.post('/signup-institutional', signupLimiter, async (req: Request, res: Re
     const nameSplit = splitName(contactName);
 
     await query(
-      `INSERT INTO companies (id, name, billing_status, trial_ends_at, industry, address, timezone)
-       VALUES ($1, $2, 'trial', now() + interval '30 days', 'hospital', $3, $4)`,
+      `INSERT INTO companies
+         (id, name, billing_status, trial_ends_at, industry, address, timezone,
+          approval_status, approval_requested_at)
+       VALUES ($1, $2, 'trial', NULL, 'hospital', $3, $4, 'pending', now())`,
       [companyId, branchName,
        String(b.address || '').trim() || null, String(b.timezone || '').trim() || null]
     );
@@ -329,17 +349,18 @@ router.post('/signup-institutional', signupLimiter, async (req: Request, res: Re
       }
     }
 
-    await setSession(req, userId, companyId, 'owner');
+    await notifyRepresentativesOfPendingCompany({
+      companyId,
+      companyName: branchName,
+      contactName: joinName(nameSplit.first, nameSplit.last),
+      contactEmail: email,
+    });
     res.status(201).json({
-      user: publicUser({
-        id: userId,
-        first_name: nameSplit.first,
-        last_name: nameSplit.last,
-        name: joinName(nameSplit.first, nameSplit.last),
-        email,
-        role: 'owner',
-      }),
-      company: { id: companyId, name: branchName },
+      ok: true,
+      approvalStatus: 'pending',
+      message:
+        'Your company is waiting for approval from a Quick Scheduling representative. You will be able to sign in after it is approved.',
+      company: { id: companyId, name: branchName, approvalStatus: 'pending' },
       institution,
       joinRequest,
     });
@@ -354,30 +375,54 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
   try {
     const { email, password } = req.body ?? {};
     if (!email || !password) {
+      await recordLoginActivity(req, {
+        attemptedEmail: String(email || ''),
+        outcome: 'failure',
+        failureReason: 'missing_credentials',
+      });
       res.status(400).json({ error: 'Email and password are required.' });
       return;
     }
     const cleanEmail = String(email).trim();
-    const { rows } = await query<DbUser & { company_name: string }>(
-      `SELECT u.*, c.name AS company_name
+    const { rows } = await query<DbUser & { company_name: string; approval_status: string; account_status: string }>(
+      `SELECT u.*, c.name AS company_name,
+              COALESCE(c.approval_status, 'approved') AS approval_status,
+              COALESCE(c.account_status, 'active') AS account_status
        FROM users u JOIN companies c ON c.id = u.company_id
        WHERE lower(u.email) = lower($1)`,
       [cleanEmail]
     );
     const bad = () => res.status(401).json({ error: 'Email or password is incorrect.' });
     if (!rows.length) {
+      await recordLoginActivity(req, {
+        attemptedEmail: cleanEmail,
+        outcome: 'failure',
+        failureReason: 'unknown_email',
+      });
       bad();
       return;
     }
     // The same email can exist in multiple companies (a multi-workspace owner).
     // Check the password against every row and prefer the owner account, so the
     // owner always lands in their owner workspace instead of an arbitrary row.
-    const matches: (DbUser & { company_name: string })[] = [];
+    const matches: (DbUser & { company_name: string; approval_status: string; account_status: string })[] = [];
     for (const row of rows) {
       // eslint-disable-next-line no-await-in-loop
       if (await bcrypt.compare(String(password), row.password_hash)) matches.push(row);
     }
     if (!matches.length) {
+      // Attribute a wrong-password attempt only when the email resolves to
+      // exactly one account. Unknown/ambiguous attempts stay company-less
+      // so they cannot leak into the wrong owner's Login activity.
+      const only = rows.length === 1 ? rows[0] : null;
+      await recordLoginActivity(req, {
+        companyId: only?.company_id || null,
+        userId: only?.id || null,
+        userName: only?.name || null,
+        attemptedEmail: cleanEmail,
+        outcome: 'failure',
+        failureReason: only ? 'invalid_password' : 'ambiguous_account',
+      });
       bad();
       return;
     }
@@ -385,17 +430,54 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
     matches.sort((a, b) => {
       const activeDiff = Number(b.is_active ?? true) - Number(a.is_active ?? true);
       if (activeDiff) return activeDiff;
+      const approvalDiff =
+        Number(b.approval_status === 'approved' && b.account_status === 'active') -
+        Number(a.approval_status === 'approved' && a.account_status === 'active');
+      if (approvalDiff) return approvalDiff;
       return roleRank(a.role) - roleRank(b.role);
     });
     const user = matches[0];
     if (!user.is_active) {
+      await recordLoginActivity(req, {
+        companyId: user.company_id,
+        userId: user.id,
+        userName: user.name,
+        attemptedEmail: cleanEmail,
+        outcome: 'failure',
+        failureReason: 'account_inactive',
+      });
       res.status(401).json({ error: 'This account has been deactivated. Contact your administrator.' });
       return;
     }
+    if (user.approval_status !== 'approved' || user.account_status === 'deactivated') {
+      const accessStatus = user.account_status === 'deactivated' ? 'deactivated' : user.approval_status;
+      await recordLoginActivity(req, {
+        companyId: user.company_id,
+        userId: user.id,
+        userName: user.name,
+        attemptedEmail: cleanEmail,
+        outcome: 'failure',
+        failureReason: accessStatus === 'deactivated' ? 'company_deactivated' : accessStatus === 'rejected' ? 'company_rejected' : 'company_pending',
+      });
+      res.status(403).json({
+        error: companyApprovalBlockedMessage(accessStatus as 'pending' | 'rejected' | 'deactivated'),
+        approvalStatus: accessStatus,
+        accountStatus: user.account_status,
+      });
+      return;
+    }
     await setSession(req, user.id, user.company_id, user.role);
+    await recordLoginActivity(req, {
+      companyId: user.company_id,
+      userId: user.id,
+      userName: user.name,
+      attemptedEmail: cleanEmail,
+      outcome: 'success',
+    });
     res.json({
       user: publicUser(user),
-      company: { id: user.company_id, name: user.company_name },
+      company: { id: user.company_id, name: user.company_name, approvalStatus: user.approval_status, accountStatus: user.account_status },
+      isPlatformRepresentative: isPlatformRepresentativeEmail(user.email),
     });
   } catch (err) {
     console.error('[auth] login failed:', err);
@@ -417,9 +499,18 @@ router.post('/logout', (req: Request, res: Response) => {
 });
 
 // POST /api/auth/change-password — signed-in users change their own
-// password (My Settings). Verifies the current password first.
+// password (My Settings). Verifies the current password first, then
+// revokes that user's other sessions while keeping this session usable.
 router.post('/change-password', requireAuth, async (req: Request, res: Response) => {
   try {
+    const approvalStatus = await getCompanyAccessStatus(req.session.companyId!);
+    if (approvalStatus && approvalStatus !== 'approved') {
+      res.status(403).json({
+        error: companyApprovalBlockedMessage(approvalStatus),
+        approvalStatus,
+      });
+      return;
+    }
     const userId = req.session.userId!;
     const { currentPassword, newPassword } = req.body ?? {};
     if (!currentPassword || !newPassword) {
@@ -443,6 +534,13 @@ router.post('/change-password', requireAuth, async (req: Request, res: Response)
     }
     const hash = await bcrypt.hash(String(newPassword), 12);
     await query('UPDATE users SET password_hash = $1 WHERE id = $2', [hash, userId]);
+    // A shared-login user who is already signed in elsewhere must not stay
+    // in after the password rotates. Sessions are DB-backed; delete every
+    // session for this user except the one making this change.
+    await query(
+      `DELETE FROM sessions WHERE sess ->> 'userId' = $1 AND sid <> $2`,
+      [userId, req.sessionID]
+    );
     res.json({ ok: true });
   } catch (err) {
     console.error('[auth] change password failed:', err);
@@ -487,8 +585,20 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
       if (req.session.homeCompanyId) {
         const { rows } = await query('SELECT name FROM companies WHERE id = $1', [req.session.homeCompanyId]);
         institutionContext.homeCompanyName = rows[0]?.name || null;
-        const { rows: vrows } = await query('SELECT id, name FROM companies WHERE id = $1', [req.session.companyId!]);
-        if (vrows.length) companyOut = { id: vrows[0].id, name: vrows[0].name };
+        const { rows: vrows } = await query(
+          `SELECT id, name, COALESCE(approval_status, 'approved') AS approval_status,
+                    COALESCE(account_status, 'active') AS account_status
+             FROM companies WHERE id = $1`,
+          [req.session.companyId!]
+        );
+        if (vrows.length) {
+          companyOut = {
+            id: vrows[0].id,
+            name: vrows[0].name,
+            approvalStatus: vrows[0].approval_status,
+            accountStatus: vrows[0].account_status,
+          };
+        }
       }
     }
     res.json({ ...data, company: companyOut, departmentAccess, institutionContext });
@@ -497,6 +607,617 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
     res.status(500).json({ error: 'Something went wrong. Please try again.' });
   }
 });
+
+// GET /api/auth/login-activity — owner-only, own company only.
+router.get('/login-activity', requireRole('owner'), async (req: Request, res: Response) => {
+  try {
+    const approvalStatus = await getCompanyAccessStatus(req.session.companyId!);
+    if (approvalStatus && approvalStatus !== 'approved') {
+      res.status(403).json({
+        error: companyApprovalBlockedMessage(approvalStatus),
+        approvalStatus,
+      });
+      return;
+    }
+    const requestedLimit = Number(req.query.limit || 100);
+    const limit = Number.isFinite(requestedLimit)
+      ? Math.min(200, Math.max(1, Math.floor(requestedLimit)))
+      : 100;
+    const { rows } = await query(
+      `SELECT la.id, la.attempted_email AS "attemptedEmail", la.outcome,
+              la.failure_reason AS "failureReason", la.source,
+              la.ip_address AS "ipAddress", la.browser, la.os,
+              la.device_type AS "deviceType", la.device_label AS "deviceLabel",
+              la.is_new_device AS "isNewDevice", la.created_at AS "createdAt",
+              u.id AS "userId", u.name AS "userName", u.email AS "userEmail", u.role AS "userRole"
+         FROM login_activity la
+         LEFT JOIN users u ON u.id = la.user_id
+        WHERE la.company_id = $1
+        ORDER BY la.created_at DESC
+        LIMIT $2`,
+      [req.session.companyId!, limit]
+    );
+    res.json({ ok: true, activity: rows });
+  } catch (err) {
+    console.error('[auth] login activity failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// GET /api/auth/company-approvals — designated representative only.
+router.get(
+  '/company-approvals',
+  requireAuth,
+  requirePlatformRepresentative,
+  async (_req: Request, res: Response) => {
+    try {
+      const { rows } = await query(
+        `SELECT c.id, c.name, c.industry, c.address, c.timezone,
+                COALESCE(c.approval_requested_at, c.created_at) AS "requestedAt",
+                owner.name AS "contactName", owner.email AS "contactEmail",
+                COALESCE(inst.legal_name, jr.institution_name) AS "institutionName",
+                jr.status AS "institutionJoinStatus"
+           FROM companies c
+           LEFT JOIN LATERAL (
+             SELECT name, email
+               FROM users
+              WHERE company_id = c.id AND role = 'owner'
+              ORDER BY created_at ASC
+              LIMIT 1
+           ) owner ON true
+           LEFT JOIN institution_branches ib ON ib.company_id = c.id
+           LEFT JOIN institutions inst ON inst.id = ib.institution_id
+           LEFT JOIN LATERAL (
+             SELECT institution_name, status
+               FROM institution_join_requests
+              WHERE requesting_company_id = c.id
+              ORDER BY created_at DESC
+              LIMIT 1
+           ) jr ON true
+          WHERE COALESCE(c.approval_status, 'approved') = 'pending'
+          ORDER BY COALESCE(c.approval_requested_at, c.created_at) ASC`
+      );
+      res.json({ ok: true, companies: rows });
+    } catch (err) {
+      console.error('[auth] company approvals failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+async function decideCompanyApproval(req: Request, res: Response, approve: boolean): Promise<void> {
+  const companyId = String(req.params.companyId || '');
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(companyId)) {
+    res.status(404).json({ error: 'Company not found.' });
+    return;
+  }
+  const nextStatus = approve ? 'approved' : 'rejected';
+  const { rows } = await query(
+    `UPDATE companies
+        SET approval_status = $1,
+            approval_decided_at = now(),
+            approval_decided_by = $2,
+            trial_ends_at = CASE
+              WHEN $1 = 'approved' AND billing_status = 'trial'
+                THEN now() + interval '30 days'
+              WHEN $1 = 'rejected' AND billing_status = 'trial'
+                THEN NULL
+              ELSE trial_ends_at
+            END,
+            billing_updated_at = now()
+      WHERE id = $3 AND COALESCE(approval_status, 'approved') = 'pending'
+      RETURNING id, name, billing_status, trial_ends_at`,
+    [nextStatus, req.session.userId!, companyId]
+  );
+
+  if (!rows.length) {
+    const { rows: existing } = await query(
+      `SELECT COALESCE(approval_status, 'approved') AS approval_status
+         FROM companies WHERE id = $1`,
+      [companyId]
+    );
+    if (!existing.length) {
+      res.status(404).json({ error: 'Company not found.' });
+    } else {
+      res.status(409).json({
+        error: 'That company has already been decided.',
+        approvalStatus: existing[0].approval_status,
+      });
+    }
+    return;
+  }
+
+  const company = rows[0];
+  const { rows: owners } = await query(
+    `SELECT id, name, email FROM users
+      WHERE company_id = $1 AND role = 'owner' AND COALESCE(is_active, true) = true
+      ORDER BY created_at ASC`,
+    [companyId]
+  );
+
+  // Best-effort applicant notification. The bell is visible after approval;
+  // email uses the existing mailer and is not claimed as guaranteed while
+  // the sending domain/test-mode limitation remains.
+  try {
+    await notify({
+      companyId,
+      userIds: owners.map((owner: any) => owner.id),
+      category: 'approvals',
+      type: approve ? 'company_approved' : 'company_rejected',
+      title: approve ? 'Your company was approved' : 'Your company was not approved',
+      body: approve
+        ? `${company.name} is approved. Your 30-day trial starts now.`
+        : `${company.name} was not approved for Quick Scheduling.`,
+      link: 'schedule',
+      bundleKey: `company_decision:${companyId}`,
+      payload: { companyId, approvalStatus: nextStatus },
+    });
+  } catch {
+    // notify() is already best-effort.
+  }
+
+  const contact = owners[0];
+  if (contact?.email) {
+    try {
+      const { sendMail, escHtml } = await import('../util/mailer.js');
+      const base = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+      const loginUrl = `${base.replace(/\/$/, '')}/login.html`;
+      await sendMail({
+        to: contact.email,
+        subject: approve
+          ? '[Quick Scheduling] Your company was approved'
+          : '[Quick Scheduling] Your company approval',
+        text: approve
+          ? `Hi ${contact.name || 'there'},\n\n${company.name} was approved for Quick Scheduling. Your 30-day trial starts now.\n\nSign in here:\n${loginUrl}\n\n— Quick Scheduling`
+          : `Hi ${contact.name || 'there'},\n\n${company.name} was not approved for Quick Scheduling, so sign-in is not available.\n\n— Quick Scheduling`,
+        html: approve
+          ? `<p>Hi ${escHtml(contact.name || 'there')},</p><p><strong>${escHtml(company.name)}</strong> was approved for Quick Scheduling. Your 30-day trial starts now.</p><p><a href="${escHtml(loginUrl)}">Sign in</a></p><p>— Quick Scheduling</p>`
+          : `<p>Hi ${escHtml(contact.name || 'there')},</p><p><strong>${escHtml(company.name)}</strong> was not approved for Quick Scheduling, so sign-in is not available.</p><p>— Quick Scheduling</p>`,
+      });
+    } catch (err) {
+      console.error('[auth] company approval email failed:', err);
+    }
+  }
+
+  res.json({
+    ok: true,
+    company: {
+      id: company.id,
+      name: company.name,
+      approvalStatus: nextStatus,
+      trialEndsAt: company.trial_ends_at,
+    },
+  });
+}
+
+router.post(
+  '/company-approvals/:companyId/approve',
+  requireAuth,
+  requirePlatformRepresentative,
+  async (req: Request, res: Response) => {
+    try {
+      await decideCompanyApproval(req, res, true);
+    } catch (err) {
+      console.error('[auth] approve company failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+router.post(
+  '/company-approvals/:companyId/reject',
+  requireAuth,
+  requirePlatformRepresentative,
+  async (req: Request, res: Response) => {
+    try {
+      await decideCompanyApproval(req, res, false);
+    } catch (err) {
+      console.error('[auth] reject company failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+async function representativeOwnCompanyIds(req: Request): Promise<Set<string>> {
+  const ids = new Set<string>();
+  if (req.session.companyId) ids.add(req.session.companyId);
+  if ((req.session as any).homeCompanyId) ids.add((req.session as any).homeCompanyId);
+  const { rows } = await query('SELECT company_id FROM users WHERE id = $1', [req.session.userId!]);
+  if (rows[0]?.company_id) ids.add(rows[0].company_id);
+  return ids;
+}
+
+async function revokeCompanySessions(companyIds: string[]): Promise<void> {
+  if (!companyIds.length) return;
+  await query(
+    `DELETE FROM sessions
+      WHERE sess ->> 'companyId' = ANY($1::text[])
+         OR sess ->> 'homeCompanyId' = ANY($1::text[])
+         OR sess ->> 'userId' IN (
+              SELECT id::text FROM users WHERE company_id = ANY($2::uuid[])
+            )`,
+    [companyIds, companyIds]
+  );
+}
+
+async function notifyCompanyAccountChange(
+  req: Request,
+  company: { id: string; name: string },
+  deactivated: boolean
+): Promise<void> {
+  const { rows: owners } = await query(
+    `SELECT id, name, email FROM users
+      WHERE company_id = $1 AND role = 'owner' AND COALESCE(is_active, true) = true
+      ORDER BY created_at ASC`,
+    [company.id]
+  );
+  try {
+    await notify({
+      companyId: company.id,
+      userIds: owners.map((owner: any) => owner.id),
+      category: 'approvals',
+      type: deactivated ? 'company_deactivated' : 'company_reactivated',
+      title: deactivated ? 'Your company was deactivated' : 'Your company was reactivated',
+      body: deactivated
+        ? `${company.name} has been deactivated. Its data is preserved, but sign-in is blocked until it is reactivated.`
+        : `${company.name} has been reactivated. You can sign in again.`,
+      link: 'schedule',
+      bundleKey: `company_account:${company.id}:${deactivated ? 'deactivated' : 'reactivated'}:${Date.now()}`,
+      payload: { companyId: company.id, accountStatus: deactivated ? 'deactivated' : 'active' },
+    });
+  } catch {
+    // notify() is already best-effort.
+  }
+  const contact = owners[0];
+  if (contact?.email) {
+    try {
+      const { sendMail, escHtml } = await import('../util/mailer.js');
+      const base = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
+      const loginUrl = `${base.replace(/\/$/, '')}/login.html`;
+      await sendMail({
+        to: contact.email,
+        subject: deactivated
+          ? '[Quick Scheduling] Your company was deactivated'
+          : '[Quick Scheduling] Your company was reactivated',
+        text: deactivated
+          ? `Hi ${contact.name || 'there'},\n\n${company.name} has been deactivated. Its data is preserved, but sign-in is blocked until it is reactivated.\n\n— Quick Scheduling`
+          : `Hi ${contact.name || 'there'},\n\n${company.name} has been reactivated. You can sign in again here:\n${loginUrl}\n\n— Quick Scheduling`,
+        html: deactivated
+          ? `<p>Hi ${escHtml(contact.name || 'there')},</p><p><strong>${escHtml(company.name)}</strong> has been deactivated. Its data is preserved, but sign-in is blocked until it is reactivated.</p><p>— Quick Scheduling</p>`
+          : `<p>Hi ${escHtml(contact.name || 'there')},</p><p><strong>${escHtml(company.name)}</strong> has been reactivated. You can <a href="${escHtml(loginUrl)}">sign in again</a>.</p><p>— Quick Scheduling</p>`,
+      });
+    } catch (err) {
+      console.error('[auth] company account email failed:', err);
+    }
+  }
+}
+
+// GET /api/auth/company-accounts — designated representative only.
+// Branch companies carry their institution grouping for the Settings list.
+router.get(
+  '/company-accounts',
+  requireAuth,
+  requirePlatformRepresentative,
+  async (_req: Request, res: Response) => {
+    try {
+      const { rows } = await query(
+        `SELECT c.id, c.name, c.industry, c.created_at AS "createdAt",
+                COALESCE(c.approval_status, 'approved') AS "approvalStatus",
+                COALESCE(c.account_status, 'active') AS "accountStatus",
+                c.approval_requested_at AS "approvalRequestedAt",
+                c.approval_decided_at AS "approvalDecidedAt",
+                c.deactivated_at AS "deactivatedAt",
+                deactivated_by.name AS "deactivatedByName",
+                c.reactivated_at AS "reactivatedAt",
+                reactivated_by.name AS "reactivatedByName",
+                owner.name AS "contactName", owner.email AS "contactEmail",
+                last_login."lastLoginAt",
+                inst.id AS "institutionId", inst.legal_name AS "institutionName",
+                ib.kind AS "branchKind",
+                inst.deactivated_at AS "institutionDeactivatedAt",
+                inst_deactivated_by.name AS "institutionDeactivatedByName",
+                inst.reactivated_at AS "institutionReactivatedAt",
+                inst_reactivated_by.name AS "institutionReactivatedByName"
+           FROM companies c
+           LEFT JOIN LATERAL (
+             SELECT name, email
+               FROM users
+              WHERE company_id = c.id AND role = 'owner'
+              ORDER BY created_at ASC
+              LIMIT 1
+           ) owner ON true
+           LEFT JOIN LATERAL (
+             SELECT MAX(created_at) AS "lastLoginAt"
+               FROM login_activity
+              WHERE company_id = c.id AND outcome = 'success'
+           ) last_login ON true
+           LEFT JOIN institution_branches ib ON ib.company_id = c.id
+           LEFT JOIN institutions inst ON inst.id = ib.institution_id
+           LEFT JOIN users deactivated_by ON deactivated_by.id = c.deactivated_by
+           LEFT JOIN users reactivated_by ON reactivated_by.id = c.reactivated_by
+           LEFT JOIN users inst_deactivated_by ON inst_deactivated_by.id = inst.deactivated_by
+           LEFT JOIN users inst_reactivated_by ON inst_reactivated_by.id = inst.reactivated_by
+          ORDER BY COALESCE(inst.legal_name, c.name) ASC,
+                   CASE WHEN ib.kind = 'main' THEN 0 ELSE 1 END,
+                   c.created_at ASC`
+      );
+      const companies = rows.map((row: any) => ({
+        ...row,
+        status:
+          row.accountStatus === 'deactivated'
+            ? 'deactivated'
+            : row.approvalStatus === 'approved'
+              ? 'active'
+              : row.approvalStatus,
+      }));
+      res.json({ ok: true, companies });
+    } catch (err) {
+      console.error('[auth] company accounts failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+async function setCompanyAccountStatus(
+  req: Request,
+  res: Response,
+  deactivate: boolean
+): Promise<void> {
+  const companyId = String(req.params.companyId || '');
+  if (!UUID_RE.test(companyId)) {
+    res.status(404).json({ error: 'Company not found.' });
+    return;
+  }
+  const { rows: existing } = await query(
+    `SELECT id, name,
+            COALESCE(approval_status, 'approved') AS approval_status,
+            COALESCE(account_status, 'active') AS account_status
+       FROM companies WHERE id = $1`,
+    [companyId]
+  );
+  if (!existing.length) {
+    res.status(404).json({ error: 'Company not found.' });
+    return;
+  }
+  const company = existing[0];
+  if (deactivate) {
+    const ownIds = await representativeOwnCompanyIds(req);
+    if (ownIds.has(companyId)) {
+      res.status(403).json({
+        error: 'You cannot deactivate your own company.',
+        accountStatus: company.account_status,
+      });
+      return;
+    }
+    if (company.approval_status !== 'approved') {
+      res.status(409).json({
+        error: 'Only an approved company can be deactivated. Use Company approvals for a pending company.',
+        approvalStatus: company.approval_status,
+        accountStatus: company.account_status,
+      });
+      return;
+    }
+    if (company.account_status === 'deactivated') {
+      res.status(409).json({ error: 'That company is already deactivated.', accountStatus: 'deactivated' });
+      return;
+    }
+  } else if (company.account_status !== 'deactivated') {
+    res.status(409).json({ error: 'That company is not deactivated.', accountStatus: company.account_status });
+    return;
+  }
+
+  const { rows } = await query(
+    deactivate
+      ? `UPDATE companies
+            SET account_status = 'deactivated',
+                deactivated_at = now(),
+                deactivated_by = $2
+          WHERE id = $1
+            AND COALESCE(approval_status, 'approved') = 'approved'
+            AND COALESCE(account_status, 'active') = 'active'
+          RETURNING id, name, approval_status, account_status,
+                    deactivated_at, deactivated_by, reactivated_at, reactivated_by`
+      : `UPDATE companies
+            SET account_status = 'active',
+                reactivated_at = now(),
+                reactivated_by = $2
+          WHERE id = $1
+            AND COALESCE(account_status, 'active') = 'deactivated'
+          RETURNING id, name, approval_status, account_status,
+                    deactivated_at, deactivated_by, reactivated_at, reactivated_by`,
+    [companyId, req.session.userId!]
+  );
+  if (!rows.length) {
+    res.status(409).json({ error: 'That company account status has already changed.' });
+    return;
+  }
+  if (deactivate) await revokeCompanySessions([companyId]);
+  await notifyCompanyAccountChange(req, rows[0], deactivate);
+  res.json({
+    ok: true,
+    company: {
+      id: rows[0].id,
+      name: rows[0].name,
+      approvalStatus: rows[0].approval_status,
+      accountStatus: rows[0].account_status,
+      status: deactivate ? 'deactivated' : 'active',
+      deactivatedAt: rows[0].deactivated_at,
+      deactivatedBy: rows[0].deactivated_by,
+      reactivatedAt: rows[0].reactivated_at,
+      reactivatedBy: rows[0].reactivated_by,
+    },
+  });
+}
+
+router.post(
+  '/company-accounts/:companyId/deactivate',
+  requireAuth,
+  requirePlatformRepresentative,
+  async (req: Request, res: Response) => {
+    try {
+      await setCompanyAccountStatus(req, res, true);
+    } catch (err) {
+      console.error('[auth] deactivate company failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+router.post(
+  '/company-accounts/:companyId/reactivate',
+  requireAuth,
+  requirePlatformRepresentative,
+  async (req: Request, res: Response) => {
+    try {
+      await setCompanyAccountStatus(req, res, false);
+    } catch (err) {
+      console.error('[auth] reactivate company failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+async function setInstitutionAccountStatus(
+  req: Request,
+  res: Response,
+  deactivate: boolean
+): Promise<void> {
+  const institutionId = String(req.params.institutionId || '');
+  if (!UUID_RE.test(institutionId)) {
+    res.status(404).json({ error: 'Institution not found.' });
+    return;
+  }
+  const { rows: institutions } = await query(
+    'SELECT id, legal_name FROM institutions WHERE id = $1',
+    [institutionId]
+  );
+  if (!institutions.length) {
+    res.status(404).json({ error: 'Institution not found.' });
+    return;
+  }
+  const { rows: branches } = await query(
+    `SELECT c.id, c.name, ib.kind,
+            COALESCE(c.approval_status, 'approved') AS approval_status,
+            COALESCE(c.account_status, 'active') AS account_status
+       FROM institution_branches ib
+       JOIN companies c ON c.id = ib.company_id
+      WHERE ib.institution_id = $1
+      ORDER BY CASE WHEN ib.kind = 'main' THEN 0 ELSE 1 END, c.created_at ASC`,
+    [institutionId]
+  );
+  if (!branches.length) {
+    res.status(404).json({ error: 'Institution has no linked branches.' });
+    return;
+  }
+  if (deactivate) {
+    const ownIds = await representativeOwnCompanyIds(req);
+    if (branches.some((branch: any) => ownIds.has(branch.id))) {
+      res.status(403).json({ error: 'You cannot deactivate your own institution.' });
+      return;
+    }
+  }
+
+  const affected = branches.filter((branch: any) =>
+    deactivate
+      ? branch.approval_status === 'approved' && branch.account_status === 'active'
+      : branch.account_status === 'deactivated'
+  );
+  if (!affected.length) {
+    res.status(409).json({
+      error: deactivate
+        ? 'That institution has no active approved branches to deactivate.'
+        : 'That institution has no deactivated branches to reactivate.',
+    });
+    return;
+  }
+  const affectedIds = affected.map((branch: any) => branch.id);
+
+  await query(
+    deactivate
+      ? `UPDATE companies
+            SET account_status = 'deactivated',
+                deactivated_at = now(),
+                deactivated_by = $2
+          WHERE id = ANY($1::uuid[])
+            AND COALESCE(approval_status, 'approved') = 'approved'
+            AND COALESCE(account_status, 'active') = 'active'`
+      : `UPDATE companies
+            SET account_status = 'active',
+                reactivated_at = now(),
+                reactivated_by = $2
+          WHERE id = ANY($1::uuid[])
+            AND COALESCE(account_status, 'active') = 'deactivated'`,
+    [affectedIds, req.session.userId!]
+  );
+  const { rows: institutionRows } = await query(
+    deactivate
+      ? `UPDATE institutions
+            SET deactivated_at = now(), deactivated_by = $2
+          WHERE id = $1
+          RETURNING id, legal_name, deactivated_at, deactivated_by,
+                    reactivated_at, reactivated_by`
+      : `UPDATE institutions
+            SET reactivated_at = now(), reactivated_by = $2
+          WHERE id = $1
+          RETURNING id, legal_name, deactivated_at, deactivated_by,
+                    reactivated_at, reactivated_by`,
+    [institutionId, req.session.userId!]
+  );
+
+  if (deactivate) await revokeCompanySessions(affectedIds);
+  for (const branch of affected) {
+    // eslint-disable-next-line no-await-in-loop
+    await notifyCompanyAccountChange(req, branch, deactivate);
+  }
+
+  res.json({
+    ok: true,
+    institution: {
+      id: institutionRows[0].id,
+      name: institutionRows[0].legal_name,
+      deactivatedAt: institutionRows[0].deactivated_at,
+      deactivatedBy: institutionRows[0].deactivated_by,
+      reactivatedAt: institutionRows[0].reactivated_at,
+      reactivatedBy: institutionRows[0].reactivated_by,
+    },
+    affectedCompanyIds: affectedIds,
+    affectedCount: affectedIds.length,
+    skippedCompanyIds: branches
+      .filter((branch: any) => !affectedIds.includes(branch.id))
+      .map((branch: any) => branch.id),
+  });
+}
+
+router.post(
+  '/company-accounts/institutions/:institutionId/deactivate',
+  requireAuth,
+  requirePlatformRepresentative,
+  async (req: Request, res: Response) => {
+    try {
+      await setInstitutionAccountStatus(req, res, true);
+    } catch (err) {
+      console.error('[auth] deactivate institution failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+router.post(
+  '/company-accounts/institutions/:institutionId/reactivate',
+  requireAuth,
+  requirePlatformRepresentative,
+  async (req: Request, res: Response) => {
+    try {
+      await setInstitutionAccountStatus(req, res, false);
+    } catch (err) {
+      console.error('[auth] reactivate institution failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
 
 function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
