@@ -30810,6 +30810,8 @@ window.qsNpOfferSend = function (btn) {
       }
     }
 
+    window.qsActivateTab = activateTab;
+
     // Re-render the active Settings sub-tab when the global department filter changes.
     window.qsRefreshSettingsForDept = function () {
       try {
@@ -31202,17 +31204,13 @@ window.qsNpOfferSend = function (btn) {
       });
     })();
 
-    // --- Billing: status banner, read-only mode, owner billing portal ---
+    // --- Billing: approved trial, payment-required lock, plan checkout ---
     (function initBilling() {
       var banner = $('billing-banner');
       function fmtDate(iso) {
         if (!iso) return '';
         var d = new Date(iso);
         return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-      }
-      function daysLeft(iso) {
-        if (!iso) return null;
-        return Math.max(0, Math.ceil((new Date(iso).getTime() - Date.now()) / 86400000));
       }
       function setBanner(cls, html) {
         banner.className = 'billing-banner ' + cls;
@@ -31221,33 +31219,34 @@ window.qsNpOfferSend = function (btn) {
       window.refreshBillingBanner = function (b) {
         window.billingInfo = b;
         document.body.classList.toggle('billing-readonly', !b.writesAllowed);
-        if (b.needsPaymentMethod) {
-          setBanner('error', '<span><strong>Billing setup incomplete.</strong> Your free trial has no payment method on file — changes are paused until billing is finished.</span>' +
-            (window.isOwner ? '<button type="button" class="btn-secondary" id="billing-fix-btn">Finish setup</button>' : '<span>Ask your workspace owner to finish setup.</span>'));
-        } else if (b.status === 'past_due') {
-          var dl = daysLeft(b.graceEndsAt);
-          setBanner('warn', '<span><strong>Payment failed.</strong> Please update your payment method' +
-            (dl !== null ? ' within <strong>' + dl + ' day' + (dl === 1 ? '' : 's') + '</strong>' : '') +
-            ' to avoid interruption.</span>' +
-            (window.isOwner ? '<button type="button" class="btn-secondary" id="billing-fix-btn">Update payment method</button>' : '<span>Ask your workspace owner to update the payment method.</span>'));
-        } else if (b.status === 'read_only') {
-          setBanner('error', '<span><strong>Billing is past due.</strong> The schedule is read-only until payment is resolved.</span>' +
-            (window.isOwner ? '<button type="button" class="btn-secondary" id="billing-fix-btn">Resolve billing</button>' : '<span>Ask your workspace owner to resolve billing.</span>'));
-        } else if (b.status === 'suspended' || b.status === 'canceled') {
-          setBanner('error', '<span><strong>This workspace is ' + (b.status === 'suspended' ? 'suspended' : 'canceled') + '.</strong> Changes are disabled.</span>' +
-            (window.isOwner ? '<button type="button" class="btn-secondary" id="billing-fix-btn">Manage billing</button>' : '<span>Ask your workspace owner to manage billing.</span>'));
+        if (b.paymentRequired) {
+          var failed = b.billingDeactivationReason === 'payment_failed' ||
+            b.billingDeactivationReason === 'subscription_unpaid';
+          setBanner('error', '<span><strong>' +
+            (failed ? 'Payment failed — account deactivated.' : 'Trial ended — payment required.') +
+            '</strong> Workspace access is blocked until payment succeeds. Choose a plan in Billing to restore access.</span>' +
+            (window.isOwner ? '<button type="button" class="btn-secondary" id="billing-fix-btn">Pay / restore</button>' : ''));
         } else if (b.status === 'trial' && b.trialEndsAt) {
-          setBanner('info', '<span>Free trial ends <strong>' + fmtDate(b.trialEndsAt) + '</strong>. Your card will be charged automatically after the trial.</span>');
+          setBanner('info', '<span>Free trial ends <strong>' + fmtDate(b.trialEndsAt) +
+            '</strong>. No card is required now. Pay when the trial ends or the account will deactivate until payment is completed.</span>' +
+            (window.isOwner ? '<button type="button" class="btn-secondary" id="billing-fix-btn">View plans</button>' : ''));
+        } else if (b.cancelAtPeriodEnd && b.currentPeriodEnd) {
+          setBanner('warn', '<span>Your subscription is set to cancel. Access continues until <strong>' +
+            fmtDate(b.currentPeriodEnd) + '</strong>, then the account will deactivate until payment is completed.</span>' +
+            (window.isOwner ? '<button type="button" class="btn-secondary" id="billing-fix-btn">Manage billing</button>' : ''));
         } else {
           banner.className = 'billing-banner hidden';
           banner.innerHTML = '';
           return;
         }
         var fixBtn = $('billing-fix-btn');
-        if (fixBtn) fixBtn.addEventListener('click', window.openBillingPortal || function () {});
+        if (fixBtn) fixBtn.addEventListener('click', function () {
+          if (window.qsActivateTab) window.qsActivateTab('billing');
+          else if (window.loadBillingTab) window.loadBillingTab();
+          var panel = $('tab-billing');
+          if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
       };
-      // A blocked write (402) refreshes the banner so the reason is visible.
-      // Non-owners never see billing UI: they get a plain error instead.
       window.showBillingBlocked = function (data) {
         if (!window.isOwner) {
           pageError('Change blocked: ' + ((data && data.error) || 'billing needs attention. Ask your workspace owner.'));
@@ -31258,43 +31257,59 @@ window.qsNpOfferSend = function (btn) {
           else setBanner('error', '<span><strong>Change blocked:</strong> ' + esc(data.error || 'billing needs attention.') + '</span>');
         });
       };
-      window.openBillingPortal = function () {
-        var btn = $('billing-fix-btn');
+      window.startBillingCheckout = function (plan, btn) {
         if (btn) btn.disabled = true;
-        // No subscription yet -> go through checkout; otherwise the Stripe portal.
-        api('/api/billing/status').then(function (r) {
-          var endpoint = (r.ok && r.data.hasSubscription) ? '/api/billing/portal' : '/api/billing/checkout';
-          return api(endpoint, { method: 'POST' });
-        }).then(function (r2) {
-          if (r2.ok && r2.data.url) window.location.href = r2.data.url;
-          else { pageError(r2.data && r2.data.error ? r2.data.error : 'Could not open billing.'); if (btn) btn.disabled = false; }
+        api('/api/billing/checkout', { method: 'POST', body: JSON.stringify({ plan: plan }) }).then(function (r) {
+          if (r.ok && r.data.url) window.location.href = r.data.url;
+          else {
+            pageError((r.data && r.data.error) || 'Could not start checkout.');
+            if (btn) btn.disabled = false;
+          }
+        }).catch(function () {
+          pageError('Could not start checkout.');
+          if (btn) btn.disabled = false;
         });
       };
-      // Stripe Checkout return: show a confirmation.
+      window.openBillingPortal = function () {
+        var btn = $('billing-tab-manage');
+        if (btn) btn.disabled = true;
+        api('/api/billing/portal', { method: 'POST' }).then(function (r) {
+          if (r.ok && r.data.url) window.location.href = r.data.url;
+          else {
+            pageError((r.data && r.data.error) || 'Could not open billing.');
+            if (btn) btn.disabled = false;
+          }
+        });
+      };
       var qs = new URLSearchParams(window.location.search);
       if (qs.get('billing') === 'success') {
-        pageSuccess('Billing is set up — your 30-day free trial is active.');
+        pageSuccess('Payment received. If Stripe has confirmed it, workspace access is restored automatically.');
         window.history.replaceState({}, '', window.location.pathname + window.location.hash);
       } else if (qs.get('billing') === 'cancelled') {
-        pageError('Billing setup was cancelled. You can finish it anytime from the billing banner.');
+        pageError('Checkout was cancelled. The account remains deactivated until payment succeeds.');
         window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+      } else if (qs.get('billing') === 'payment-required') {
+        pageError('Payment is required. Choose a plan in Billing to restore workspace access.');
       }
-      // Billing is owner-only: no billing tab, banners, or status UI for anyone else.
       api('/api/auth/me').then(function (r) {
         if (!r.ok || r.data.user.role !== 'owner') return;
+        window.isOwner = true;
         api('/api/billing/status').then(function (r2) {
-          if (r2.ok) window.refreshBillingBanner(r2.data);
+          if (r2.ok) {
+            window.refreshBillingBanner(r2.data);
+            if (r2.data.paymentRequired && window.loadBillingTab) window.loadBillingTab();
+          }
         });
       });
     })();
 
-    // Intercept blocked writes globally so every form explains itself:
-    // 402 (billing) refreshes the banner; 403 'active department' prompts a department pick.
+    // Intercept blocked writes globally so every form explains itself.
     (function () {
       var origApi = api;
       api = function (path, opts) {
         return origApi(path, opts).then(function (result) {
-          if (result.status === 402 && result.data && result.data.billingStatus && window.showBillingBlocked) {
+          if ((result.status === 402 || result.status === 403) && result.data &&
+              (result.data.billingStatus || result.data.paymentRequired) && window.showBillingBlocked) {
             window.showBillingBlocked(result.data);
           }
           if (result.status === 403 && result.data &&
@@ -31306,7 +31321,7 @@ window.qsNpOfferSend = function (btn) {
       };
     })();
 
-    // Billing tab content.
+    // Billing tab content — owner only.
     window.loadBillingTab = function () {
       var body = $('billing-tab-body');
       function fmtDate(iso) {
@@ -31314,33 +31329,54 @@ window.qsNpOfferSend = function (btn) {
         return new Date(iso).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' });
       }
       var labels = {
-        trial: 'Free trial', active: 'Active', past_due: 'Past due — grace period',
-        read_only: 'Read-only — billing past due', suspended: 'Suspended', canceled: 'Canceled'
+        trial: 'Free trial', active: 'Active — paid',
+        past_due: 'Payment failed — deactivated',
+        payment_required: 'Payment required — deactivated',
+        read_only: 'Payment required — deactivated',
+        suspended: 'Payment required — deactivated', canceled: 'Canceled'
       };
       api('/api/billing/status').then(function (r) {
         if (!r.ok) { body.innerHTML = '<p style="color:var(--danger)">Could not load billing status.</p>'; return; }
         var b = r.data;
         var html = '<p><strong>Status:</strong> ' + esc(labels[b.status] || b.status) + '</p>';
+        if (b.plan) html += '<p><strong>Plan:</strong> ' + esc(b.plan) + '</p>';
         if (b.status === 'trial' && b.trialEndsAt) {
-          html += '<p style="color:var(--dim)">Your free trial ends on <strong>' + esc(fmtDate(b.trialEndsAt)) + '</strong>. Your card will be charged automatically after the trial.</p>';
+          html += '<p style="color:var(--dim)">Your 30-day free trial ends on <strong>' + esc(fmtDate(b.trialEndsAt)) +
+            '</strong>. No card is required now. Pay when the trial ends or the account will deactivate until payment is completed.</p>';
+        }
+        if (b.paymentRequired) {
+          html += '<p style="color:var(--danger)"><strong>Workspace access is deactivated until payment succeeds.</strong> ' +
+            'Choose a plan below to pay and restore access automatically. Your data is preserved.</p>';
         }
         if (b.currentPeriodEnd && (b.status === 'active' || b.cancelAtPeriodEnd)) {
           html += '<p style="color:var(--dim)">Current billing period ends <strong>' + esc(fmtDate(b.currentPeriodEnd)) + '</strong>.' +
-            (b.cancelAtPeriodEnd ? ' Your subscription is set to cancel — access continues until then.' : '') + '</p>';
+            (b.cancelAtPeriodEnd ? ' Your subscription is set to cancel — access continues until then, then the account deactivates until payment is completed.' : '') + '</p>';
         }
-        if (b.status === 'past_due' && b.graceEndsAt) {
-          html += '<p style="color:var(--danger)">Payment failed. Update your payment method by <strong>' + esc(fmtDate(b.graceEndsAt)) + '</strong> to avoid interruption.</p>';
+        if (window.isOwner && b.status !== 'active' && !(b.hasSubscription && (b.status === 'past_due' || b.status === 'payment_required'))) {
+          html += '<h3>' + (b.paymentRequired ? 'Choose a plan to restore access' : 'Choose a plan') + '</h3>';
+          (b.plans || []).forEach(function (plan) {
+            html += '<p><button type="button" class="btn-primary billing-plan-btn" data-plan="' + esc(plan.id) + '"' +
+              (plan.configured ? '' : ' disabled') + '>' +
+              esc(plan.name) + ' — ' + esc(plan.amountLabel) + '</button>' +
+              (plan.configured ? '' : ' <span style="color:var(--dim)">Not configured yet</span>') + '</p>';
+          });
+          if (b.status === 'trial') {
+            html += '<p style="color:var(--dim);font-size:0.85rem">Paying early is optional. Checkout keeps your existing trial end date, so it does not shorten the free trial.</p>';
+          }
         }
-        if (b.needsPaymentMethod) {
-          html += '<p style="color:var(--danger)">No payment method on file. Finish billing setup to keep making changes.</p>';
-        }
-        if (window.isOwner) {
-          html += '<p><button type="button" class="btn-primary" id="billing-tab-manage">Manage billing</button></p>' +
+        if (window.isOwner && b.hasSubscription) {
+          html += '<p><button type="button" class="btn-secondary" id="billing-tab-manage">Manage billing</button></p>' +
             '<p style="color:var(--dim);font-size:0.85rem">Update your card, view invoices, or cancel — handled securely by Stripe.</p>';
-        } else {
+        }
+        if (!window.isOwner) {
           html += '<p style="color:var(--dim)">Only the workspace owner can manage billing.</p>';
         }
         body.innerHTML = html;
+        body.querySelectorAll('.billing-plan-btn').forEach(function (btn) {
+          btn.addEventListener('click', function () {
+            window.startBillingCheckout(btn.getAttribute('data-plan'), btn);
+          });
+        });
         var manage = $('billing-tab-manage');
         if (manage) manage.addEventListener('click', function () { window.openBillingPortal(); });
       });

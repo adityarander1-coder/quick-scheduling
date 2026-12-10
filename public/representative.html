@@ -52,7 +52,7 @@
     </section>
 
     <section id="panel-accounts" class="hidden">
-      <p class="muted">Deactivating a company immediately signs out its users and blocks sign-in and company access, while preserving all data. Branch companies are grouped under their institution.</p>
+      <p class="muted">Manual deactivation immediately signs out users and blocks sign-in and company access, while preserving all data. Payment-deactivated companies are shown separately; payment cannot undo a manual deactivation. Branch companies are grouped under their institution.</p>
       <div id="accounts-list"><p class="muted">Loading…</p></div>
     </section>
 
@@ -123,18 +123,19 @@
     }).catch(function(){box.innerHTML='<p class="muted">Could not load company approvals.</p>';});
   }
 
-  function statusLabel(row){return {active:'Active',deactivated:'Deactivated',pending:'Approval pending',rejected:'Not approved'}[row.status]||row.status;}
+  function statusLabel(row){return {active:'Active',trial:'Free trial',payment_required:'Payment required — deactivated',deactivated:'Manually deactivated',pending:'Approval pending',rejected:'Not approved'}[row.status]||row.status;}
   function companyRow(row){
     var contact=[row.contactName,row.contactEmail].filter(Boolean).join(' · ');
     var audit=[];
     if(row.deactivatedAt)audit.push('Deactivated '+fmt(row.deactivatedAt)+(row.deactivatedByName?' by '+row.deactivatedByName:''));
     if(row.reactivatedAt)audit.push('Reactivated '+fmt(row.reactivatedAt)+(row.reactivatedByName?' by '+row.reactivatedByName:''));
-    var meta=[row.branchKind==='main'?'Main branch':(row.institutionId?'Branch':''),contact,row.createdAt?'Created '+fmt(row.createdAt):'',row.lastLoginAt?'Last login '+fmt(row.lastLoginAt):'No successful login recorded',audit.join(' · ')].filter(Boolean).join(' · ');
+    var billingMeta=row.status==='trial'&&row.trialEndsAt?'Trial ends '+fmt(row.trialEndsAt):row.status==='payment_required'?'Billing deactivated '+(row.billingDeactivatedAt?fmt(row.billingDeactivatedAt):'')+(row.billingDeactivationReason?' · '+row.billingDeactivationReason.replace(/_/g,' '):''):row.billingPlan?'Plan: '+row.billingPlan:'';
+    var meta=[row.branchKind==='main'?'Main branch':(row.institutionId?'Branch':''),contact,billingMeta,row.createdAt?'Created '+fmt(row.createdAt):'',row.lastLoginAt?'Last login '+fmt(row.lastLoginAt):'No successful login recorded',audit.join(' · ')].filter(Boolean).join(' · ');
     var action='';
-    if(row.status==='active')action='<button class="danger" type="button" data-company-action="deactivate" data-company-id="'+esc(row.id)+'" data-company-name="'+esc(row.name)+'" data-branch-kind="'+esc(row.branchKind||'')+'">Deactivate</button>';
+    if(row.status==='active'||row.status==='trial'||row.status==='payment_required')action='<button class="danger" type="button" data-company-action="deactivate" data-company-id="'+esc(row.id)+'" data-company-name="'+esc(row.name)+'" data-branch-kind="'+esc(row.branchKind||'')+'">Manually deactivate</button>';
     else if(row.status==='deactivated')action='<button class="primary" type="button" data-company-action="reactivate" data-company-id="'+esc(row.id)+'" data-company-name="'+esc(row.name)+'">Reactivate</button>';
     else if(row.status==='pending')action='<span class="muted">Use Company approvals</span>';
-    var badgeClass=row.status==='active'?'active-badge':row.status==='deactivated'?'deactivated-badge':'pending-badge';
+    var badgeClass=(row.status==='active'||row.status==='trial')?'active-badge':(row.status==='deactivated'||row.status==='payment_required')?'deactivated-badge':'pending-badge';
     return '<div class="row"><div><strong>'+esc(row.name)+'</strong> <span class="badge '+badgeClass+'">'+esc(statusLabel(row))+'</span>'+(meta?'<div class="meta">'+esc(meta)+'</div>':'')+'</div><span class="actions">'+action+'</span></div>';
   }
   function act(url,message,success,button){
@@ -162,7 +163,7 @@
       var html=standalone.map(companyRow).join('');
       Object.keys(institutions).forEach(function(id){
         var group=institutions[id],first=group.rows[0]||{};
-        var hasActive=group.rows.some(function(row){return row.status==='active';});
+        var hasActive=group.rows.some(function(row){return row.accountStatus!=='deactivated'&&row.approvalStatus==='approved';});
         var hasDeactivated=group.rows.some(function(row){return row.status==='deactivated';});
         var audit=[];
         if(first.institutionDeactivatedAt)audit.push('Whole institution deactivated '+fmt(first.institutionDeactivatedAt)+(first.institutionDeactivatedByName?' by '+first.institutionDeactivatedByName:''));

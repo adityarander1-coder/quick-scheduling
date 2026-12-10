@@ -44,7 +44,8 @@ router.get('/info', publicLimit(30), async (req: Request, res: Response) => {
       `SELECT i.used_at, i.expires_at, u.first_name, u.last_name, u.name, u.is_active,
               c.id AS company_id, c.name AS company_name,
               COALESCE(c.approval_status, 'approved') AS approval_status,
-              COALESCE(c.account_status, 'active') AS account_status
+              COALESCE(c.account_status, 'active') AS account_status,
+              c.billing_deactivated_at, c.billing_deactivation_reason
        FROM invites i
        JOIN users u ON u.id = i.user_id
        JOIN companies c ON c.id = i.company_id
@@ -65,7 +66,7 @@ router.get('/info', publicLimit(30), async (req: Request, res: Response) => {
     const last = inv.last_name ?? '';
     res.json({
       companyName: inv.company_name,
-      approvalStatus: inv.account_status === 'deactivated' ? 'deactivated' : inv.approval_status,
+      approvalStatus: inv.account_status === 'deactivated' ? 'deactivated' : inv.billing_deactivated_at ? 'payment_required' : inv.approval_status,
       accountStatus: inv.account_status,
       firstName: first,
       lastName: last,
@@ -98,7 +99,8 @@ router.post('/accept', publicLimit(10), async (req: Request, res: Response) => {
               u.department_id, u.job_role, u.end_date,
               c.name AS company_name,
               COALESCE(c.approval_status, 'approved') AS approval_status,
-              COALESCE(c.account_status, 'active') AS account_status
+              COALESCE(c.account_status, 'active') AS account_status,
+              c.billing_deactivated_at, c.billing_deactivation_reason
        FROM invites i
        JOIN users u ON u.id = i.user_id
        JOIN companies c ON c.id = i.company_id
@@ -115,19 +117,19 @@ router.post('/accept', publicLimit(10), async (req: Request, res: Response) => {
       res.status(400).json({ error: INVALID_MSG });
       return;
     }
-    if (inv.approval_status !== 'approved' || inv.account_status === 'deactivated') {
-      const accessStatus = inv.account_status === 'deactivated' ? 'deactivated' : inv.approval_status;
+    if (inv.approval_status !== 'approved' || inv.account_status === 'deactivated' || inv.billing_deactivated_at) {
+      const accessStatus = inv.account_status === 'deactivated' ? 'deactivated' : inv.billing_deactivated_at ? 'payment_required' : inv.approval_status;
       await recordLoginActivity(req, {
         companyId: inv.company_id,
         userId: inv.user_id,
         userName: inv.name,
         attemptedEmail: inv.email,
         outcome: 'failure',
-        failureReason: accessStatus === 'deactivated' ? 'company_deactivated' : accessStatus === 'rejected' ? 'company_rejected' : 'company_pending',
+        failureReason: accessStatus === 'deactivated' ? 'company_deactivated' : accessStatus === 'payment_required' ? 'company_payment_required' : accessStatus === 'rejected' ? 'company_rejected' : 'company_pending',
         source: 'invite_accept',
       });
       res.status(403).json({
-        error: companyApprovalBlockedMessage(accessStatus),
+        error: companyApprovalBlockedMessage(accessStatus, inv.billing_deactivation_reason),
         approvalStatus: accessStatus,
         accountStatus: inv.account_status,
       });

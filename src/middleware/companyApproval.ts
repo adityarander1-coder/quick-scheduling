@@ -3,13 +3,16 @@ import {
   companyApprovalBlockedMessage,
   getCompanyAccessStatus,
 } from '../util/loginActivity.js';
+import { getCompanyBillingState } from '../util/billingAccess.js';
 
 /**
  * Defense in depth for a session that already existed when a company became
- * pending/rejected/deactivated. Normal sign-in and signup do not create such a session.
- * Auth status/logout, representative approval endpoints, and switching back
- * to the home company remain available. Representative sessions have no
- * companyId and are handled by their own authorization gate.
+ * pending/rejected/manually deactivated/payment-deactivated.
+ *
+ * Payment deactivation is billing-only for the owner: auth status/logout
+ * and /api/billing/* remain available so the owner can pay and restore the
+ * company. Employees/schedulers and every workspace API remain blocked.
+ * Representative sessions have no companyId and use their own gate.
  */
 export async function companyApprovalGate(
   req: Request,
@@ -44,10 +47,29 @@ export async function companyApprovalGate(
       return;
     }
 
+    if (
+      status === 'payment_required' &&
+      session.role === 'owner' &&
+      (path === '/billing' || path.startsWith('/billing/'))
+    ) {
+      next();
+      return;
+    }
+
+    const billingState =
+      status === 'payment_required'
+        ? await getCompanyBillingState(session.companyId)
+        : null;
     res.status(403).json({
-      error: companyApprovalBlockedMessage(status),
+      error: companyApprovalBlockedMessage(
+        status,
+        billingState?.billingDeactivationReason
+      ),
       approvalStatus: status,
       accountStatus: status === 'deactivated' ? 'deactivated' : 'active',
+      billingStatus: billingState?.billingStatus,
+      paymentRequired: status === 'payment_required',
+      billingDeactivationReason: billingState?.billingDeactivationReason || null,
     });
   } catch (err) {
     console.error('[company-approvals] approval gate failed:', err);

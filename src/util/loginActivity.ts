@@ -2,10 +2,14 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { query } from '../db.js';
 import { notify } from './notify.js';
+import {
+  billingDeactivationMessage,
+  enforceCompanyBillingDeadline,
+} from './billingAccess.js';
 
 export type CompanyApprovalStatus = 'pending' | 'approved' | 'rejected';
 export type CompanyAccountStatus = 'active' | 'deactivated';
-export type CompanyAccessStatus = CompanyApprovalStatus | 'deactivated';
+export type CompanyAccessStatus = CompanyApprovalStatus | 'deactivated' | 'payment_required';
 export type LoginActivitySource =
   | 'login'
   | 'invite_accept'
@@ -34,19 +38,23 @@ export async function getCompanyAccessStatus(
   companyId: string | null | undefined
 ): Promise<CompanyAccessStatus | null> {
   if (!companyId) return null;
-  const { rows } = await query(
-    `SELECT COALESCE(approval_status, 'approved') AS approval_status,
-            COALESCE(account_status, 'active') AS account_status
-       FROM companies WHERE id = $1`,
-    [companyId]
-  );
-  if (!rows.length) return null;
-  return rows[0].account_status === 'deactivated'
-    ? 'deactivated'
-    : rows[0].approval_status;
+  const state = await enforceCompanyBillingDeadline(companyId, 'access_check');
+  if (!state) return null;
+  if (state.accountStatus === 'deactivated') return 'deactivated';
+  if (state.approvalStatus !== 'approved') {
+    return state.approvalStatus as CompanyApprovalStatus;
+  }
+  if (state.billingDeactivatedAt) return 'payment_required';
+  return 'approved';
 }
 
-export function companyApprovalBlockedMessage(status: CompanyAccessStatus): string {
+export function companyApprovalBlockedMessage(
+  status: CompanyAccessStatus,
+  billingReason?: string | null
+): string {
+  if (status === 'payment_required') {
+    return billingDeactivationMessage(billingReason);
+  }
   if (status === 'deactivated') {
     return 'This company account has been deactivated. Contact the Quick Scheduling representative if you believe this is a mistake.';
   }

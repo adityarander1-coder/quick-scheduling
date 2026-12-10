@@ -25,6 +25,7 @@ import {
   requirePlatformRepresentative,
 } from '../util/representative.js';
 import { notify } from '../util/notify.js';
+import { enforceCompanyBillingDeadline } from '../util/billingAccess.js';
 
 const router = Router();
 
@@ -153,20 +154,42 @@ export function setRepresentativeSession(req: Request, representativeId: string,
 }
 
 async function loadUserAndCompany(userId: string) {
-  const { rows } = await query<DbUser & { company_name: string; approval_status: string; account_status: string }>(
+  const { rows } = await query<
+    DbUser & {
+      company_name: string;
+      approval_status: string;
+      account_status: string;
+      billing_status: string;
+      billing_deactivated_at: string | null;
+      billing_deactivation_reason: string | null;
+      trial_ends_at: string | null;
+    }
+  >(
     `SELECT u.id, u.company_id, u.first_name, u.last_name, u.name, u.nickname, u.email, u.alt_email, u.phone, u.department_id,
             u.job_role, u.job_role_id, u.end_date, u.is_active, u.role, u.profile_color, c.name AS company_name,
             COALESCE(c.approval_status, 'approved') AS approval_status,
-            COALESCE(c.account_status, 'active') AS account_status
+            COALESCE(c.account_status, 'active') AS account_status,
+            c.billing_status, c.billing_deactivated_at,
+            c.billing_deactivation_reason, c.trial_ends_at
      FROM users u JOIN companies c ON c.id = u.company_id
      WHERE u.id = $1`,
     [userId]
   );
   if (!rows.length) return null;
   const u = rows[0];
+  const paymentRequired = !!u.billing_deactivated_at;
   return {
     user: publicUser(u),
-    company: { id: u.company_id, name: u.company_name, approvalStatus: u.approval_status, accountStatus: u.account_status },
+    company: {
+      id: u.company_id,
+      name: u.company_name,
+      approvalStatus: paymentRequired ? 'payment_required' : u.approval_status,
+      accountStatus: u.account_status,
+      billingStatus: u.billing_status,
+      paymentRequired,
+      billingDeactivationReason: u.billing_deactivation_reason,
+      trialEndsAt: u.trial_ends_at,
+    },
   };
 }
 
@@ -242,7 +265,7 @@ router.post('/signup', signupLimiter, async (req: Request, res: Response) => {
       ok: true,
       approvalStatus: 'pending',
       message:
-        'Your company is waiting for approval from a Quick Scheduling representative. You will be able to sign in after it is approved.',
+        'Your company is waiting for approval from a Quick Scheduling representative. After approval, your 30-day free trial starts with no card upfront. Pay when the trial ends or the account will deactivate until payment is completed.',
       company: { id: companyId, name: String(companyName).trim(), approvalStatus: 'pending' },
     });
   } catch (err) {
@@ -374,7 +397,7 @@ router.post('/signup-institutional', signupLimiter, async (req: Request, res: Re
       ok: true,
       approvalStatus: 'pending',
       message:
-        'Your company is waiting for approval from a Quick Scheduling representative. You will be able to sign in after it is approved.',
+        'Your company is waiting for approval from a Quick Scheduling representative. After approval, your 30-day free trial starts with no card upfront. Pay when the trial ends or the account will deactivate until payment is completed.',
       company: { id: companyId, name: branchName, approvalStatus: 'pending' },
       institution,
       joinRequest,
@@ -421,10 +444,21 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
         return;
       }
     }
-    const { rows } = await query<DbUser & { company_name: string; approval_status: string; account_status: string }>(
+    const { rows } = await query<
+      DbUser & {
+        company_name: string;
+        approval_status: string;
+        account_status: string;
+        billing_status: string;
+        billing_deactivated_at: string | null;
+        billing_deactivation_reason: string | null;
+      }
+    >(
       `SELECT u.*, c.name AS company_name,
               COALESCE(c.approval_status, 'approved') AS approval_status,
-              COALESCE(c.account_status, 'active') AS account_status
+              COALESCE(c.account_status, 'active') AS account_status,
+              c.billing_status, c.billing_deactivated_at,
+              c.billing_deactivation_reason
        FROM users u JOIN companies c ON c.id = u.company_id
        WHERE lower(u.email) = lower($1)`,
       [cleanEmail]
@@ -444,7 +478,7 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
     // The same email can exist in multiple companies (a multi-workspace owner).
     // Check the password against every row and prefer the owner account, so the
     // owner always lands in their owner workspace instead of an arbitrary row.
-    const matches: (DbUser & { company_name: string; approval_status: string; account_status: string })[] = [];
+    const matches: typeof rows = [];
     for (const row of rows) {
       // eslint-disable-next-line no-await-in-loop
       if (await bcrypt.compare(String(password), row.password_hash)) matches.push(row);
@@ -474,14 +508,33 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
       bad();
       return;
     }
+    // Login is also a trial-expiry backstop if the periodic job has not run.
+    for (const match of matches) {
+      const state = await enforceCompanyBillingDeadline(match.company_id, 'login_check');
+      if (state) {
+        match.billing_status = state.billingStatus;
+        match.billing_deactivated_at = state.billingDeactivatedAt
+          ? new Date(state.billingDeactivatedAt).toISOString()
+          : null;
+        match.billing_deactivation_reason = state.billingDeactivationReason;
+      }
+    }
     const roleRank = (r: string) => (r === 'owner' ? 0 : r === 'scheduler' ? 1 : 2);
+    const accessRank = (row: (typeof rows)[number]) => {
+      if (row.approval_status === 'approved' && row.account_status === 'active' && !row.billing_deactivated_at) return 2;
+      if (
+        row.approval_status === 'approved' &&
+        row.account_status === 'active' &&
+        row.billing_deactivated_at &&
+        row.role === 'owner'
+      ) return 1;
+      return 0;
+    };
     matches.sort((a, b) => {
       const activeDiff = Number(b.is_active ?? true) - Number(a.is_active ?? true);
       if (activeDiff) return activeDiff;
-      const approvalDiff =
-        Number(b.approval_status === 'approved' && b.account_status === 'active') -
-        Number(a.approval_status === 'approved' && a.account_status === 'active');
-      if (approvalDiff) return approvalDiff;
+      const accessDiff = accessRank(b) - accessRank(a);
+      if (accessDiff) return accessDiff;
       return roleRank(a.role) - roleRank(b.role);
     });
     const user = matches[0];
@@ -497,20 +550,43 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
       res.status(401).json({ error: 'This account has been deactivated. Contact your administrator.' });
       return;
     }
-    if (user.approval_status !== 'approved' || user.account_status === 'deactivated') {
-      const accessStatus = user.account_status === 'deactivated' ? 'deactivated' : user.approval_status;
+    const paymentRequired = !!user.billing_deactivated_at;
+    if (
+      user.approval_status !== 'approved' ||
+      user.account_status === 'deactivated' ||
+      (paymentRequired && user.role !== 'owner')
+    ) {
+      const accessStatus =
+        user.account_status === 'deactivated'
+          ? 'deactivated'
+          : paymentRequired
+            ? 'payment_required'
+            : user.approval_status;
       await recordLoginActivity(req, {
         companyId: user.company_id,
         userId: user.id,
         userName: user.name,
         attemptedEmail: cleanEmail,
         outcome: 'failure',
-        failureReason: accessStatus === 'deactivated' ? 'company_deactivated' : accessStatus === 'rejected' ? 'company_rejected' : 'company_pending',
+        failureReason:
+          accessStatus === 'deactivated'
+            ? 'company_deactivated'
+            : accessStatus === 'payment_required'
+              ? 'company_payment_required'
+              : accessStatus === 'rejected'
+                ? 'company_rejected'
+                : 'company_pending',
       });
       res.status(403).json({
-        error: companyApprovalBlockedMessage(accessStatus as 'pending' | 'rejected' | 'deactivated'),
+        error: companyApprovalBlockedMessage(
+          accessStatus as 'pending' | 'rejected' | 'deactivated' | 'payment_required',
+          user.billing_deactivation_reason
+        ),
         approvalStatus: accessStatus,
         accountStatus: user.account_status,
+        billingStatus: user.billing_status,
+        paymentRequired,
+        billingDeactivationReason: user.billing_deactivation_reason,
       });
       return;
     }
@@ -524,8 +600,17 @@ router.post('/login', loginLimiter, async (req: Request, res: Response) => {
     });
     res.json({
       user: publicUser(user),
-      company: { id: user.company_id, name: user.company_name, approvalStatus: user.approval_status, accountStatus: user.account_status },
-      redirectTo: '/app.html',
+      company: {
+        id: user.company_id,
+        name: user.company_name,
+        approvalStatus: paymentRequired ? 'payment_required' : user.approval_status,
+        accountStatus: user.account_status,
+        billingStatus: user.billing_status,
+        paymentRequired,
+        billingDeactivationReason: user.billing_deactivation_reason,
+      },
+      billingOnly: paymentRequired,
+      redirectTo: paymentRequired ? '/app.html?billing=payment-required' : '/app.html',
     });
   } catch (err) {
     console.error('[auth] login failed:', err);
@@ -635,7 +720,9 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
         institutionContext.homeCompanyName = rows[0]?.name || null;
         const { rows: vrows } = await query(
           `SELECT id, name, COALESCE(approval_status, 'approved') AS approval_status,
-                    COALESCE(account_status, 'active') AS account_status
+                    COALESCE(account_status, 'active') AS account_status,
+                    billing_status, billing_deactivated_at,
+                    billing_deactivation_reason, trial_ends_at
              FROM companies WHERE id = $1`,
           [req.session.companyId!]
         );
@@ -643,8 +730,14 @@ router.get('/me', requireAuth, async (req: Request, res: Response) => {
           companyOut = {
             id: vrows[0].id,
             name: vrows[0].name,
-            approvalStatus: vrows[0].approval_status,
+            approvalStatus: vrows[0].billing_deactivated_at
+              ? 'payment_required'
+              : vrows[0].approval_status,
             accountStatus: vrows[0].account_status,
+            billingStatus: vrows[0].billing_status,
+            paymentRequired: !!vrows[0].billing_deactivated_at,
+            billingDeactivationReason: vrows[0].billing_deactivation_reason,
+            trialEndsAt: vrows[0].trial_ends_at,
           };
         }
       }
@@ -916,13 +1009,19 @@ async function decideCompanyApproval(req: Request, res: Response, approve: boole
             approval_decided_by = NULL,
             approval_decided_by_representative_id = $2,
             approval_decided_by_email = $4,
+            billing_status = CASE WHEN $1 = 'approved' THEN 'trial' ELSE billing_status END,
             trial_ends_at = CASE
-              WHEN $1 = 'approved' AND billing_status = 'trial'
-                THEN now() + interval '30 days'
-              WHEN $1 = 'rejected' AND billing_status = 'trial'
-                THEN NULL
+              WHEN $1 = 'approved' THEN now() + interval '30 days'
+              WHEN $1 = 'rejected' AND billing_status = 'trial' THEN NULL
               ELSE trial_ends_at
             END,
+            payment_enforcement_enabled = CASE
+              WHEN $1 = 'approved' THEN true
+              ELSE payment_enforcement_enabled
+            END,
+            billing_deactivated_at = CASE WHEN $1 = 'approved' THEN NULL ELSE billing_deactivated_at END,
+            billing_deactivation_reason = CASE WHEN $1 = 'approved' THEN NULL ELSE billing_deactivation_reason END,
+            billing_deactivation_source = CASE WHEN $1 = 'approved' THEN NULL ELSE billing_deactivation_source END,
             billing_updated_at = now()
       WHERE id = $3 AND COALESCE(approval_status, 'approved') = 'pending'
       RETURNING id, name, billing_status, trial_ends_at`,
@@ -965,7 +1064,7 @@ async function decideCompanyApproval(req: Request, res: Response, approve: boole
       type: approve ? 'company_approved' : 'company_rejected',
       title: approve ? 'Your company was approved' : 'Your company was not approved',
       body: approve
-        ? `${company.name} is approved. Your 30-day trial starts now.`
+        ? `${company.name} is approved. Your 30-day free trial starts now, with no card upfront. Pay when the trial ends or the account will deactivate until payment is completed.`
         : `${company.name} was not approved for Quick Scheduling.`,
       link: 'schedule',
       bundleKey: `company_decision:${companyId}`,
@@ -987,10 +1086,10 @@ async function decideCompanyApproval(req: Request, res: Response, approve: boole
           ? '[Quick Scheduling] Your company was approved'
           : '[Quick Scheduling] Your company approval',
         text: approve
-          ? `Hi ${contact.name || 'there'},\n\n${company.name} was approved for Quick Scheduling. Your 30-day trial starts now.\n\nSign in here:\n${loginUrl}\n\n— Quick Scheduling`
+          ? `Hi ${contact.name || 'there'},\n\n${company.name} was approved for Quick Scheduling. Your 30-day free trial starts now, with no card upfront. Pay when the trial ends or the account will deactivate until payment is completed.\n\nSign in here:\n${loginUrl}\n\n— Quick Scheduling`
           : `Hi ${contact.name || 'there'},\n\n${company.name} was not approved for Quick Scheduling, so sign-in is not available.\n\n— Quick Scheduling`,
         html: approve
-          ? `<p>Hi ${escHtml(contact.name || 'there')},</p><p><strong>${escHtml(company.name)}</strong> was approved for Quick Scheduling. Your 30-day trial starts now.</p><p><a href="${escHtml(loginUrl)}">Sign in</a></p><p>— Quick Scheduling</p>`
+          ? `<p>Hi ${escHtml(contact.name || 'there')},</p><p><strong>${escHtml(company.name)}</strong> was approved for Quick Scheduling. Your 30-day free trial starts now, with no card upfront. Pay when the trial ends or the account will deactivate until payment is completed.</p><p><a href="${escHtml(loginUrl)}">Sign in</a></p><p>— Quick Scheduling</p>`
           : `<p>Hi ${escHtml(contact.name || 'there')},</p><p><strong>${escHtml(company.name)}</strong> was not approved for Quick Scheduling, so sign-in is not available.</p><p>— Quick Scheduling</p>`,
       });
     } catch (err) {
@@ -1114,6 +1213,11 @@ router.get(
         `SELECT c.id, c.name, c.industry, c.created_at AS "createdAt",
                 COALESCE(c.approval_status, 'approved') AS "approvalStatus",
                 COALESCE(c.account_status, 'active') AS "accountStatus",
+                c.billing_status AS "billingStatus",
+                c.billing_plan AS "billingPlan",
+                c.trial_ends_at AS "trialEndsAt",
+                c.billing_deactivated_at AS "billingDeactivatedAt",
+                c.billing_deactivation_reason AS "billingDeactivationReason",
                 c.approval_requested_at AS "approvalRequestedAt",
                 c.approval_decided_at AS "approvalDecidedAt",
                 c.deactivated_at AS "deactivatedAt",
@@ -1156,9 +1260,13 @@ router.get(
         status:
           row.accountStatus === 'deactivated'
             ? 'deactivated'
-            : row.approvalStatus === 'approved'
-              ? 'active'
-              : row.approvalStatus,
+            : row.approvalStatus !== 'approved'
+              ? row.approvalStatus
+              : row.billingDeactivatedAt
+                ? 'payment_required'
+                : row.billingStatus === 'trial'
+                  ? 'trial'
+                  : 'active',
       }));
       res.json({ ok: true, companies });
     } catch (err) {
@@ -1181,7 +1289,8 @@ async function setCompanyAccountStatus(
   const { rows: existing } = await query(
     `SELECT id, name,
             COALESCE(approval_status, 'approved') AS approval_status,
-            COALESCE(account_status, 'active') AS account_status
+            COALESCE(account_status, 'active') AS account_status,
+            billing_status, billing_deactivated_at, billing_deactivation_reason
        FROM companies WHERE id = $1`,
     [companyId]
   );
@@ -1219,7 +1328,7 @@ async function setCompanyAccountStatus(
           WHERE id = $1
             AND COALESCE(approval_status, 'approved') = 'approved'
             AND COALESCE(account_status, 'active') = 'active'
-          RETURNING id, name, approval_status, account_status,
+          RETURNING id, name, approval_status, account_status, billing_status, billing_deactivated_at, billing_deactivation_reason,
                     deactivated_at, deactivated_by, deactivated_by_representative_id, deactivated_by_email, reactivated_at, reactivated_by, reactivated_by_representative_id, reactivated_by_email`
       : `UPDATE companies
             SET account_status = 'active',
@@ -1229,7 +1338,7 @@ async function setCompanyAccountStatus(
                 reactivated_by_email = $3
           WHERE id = $1
             AND COALESCE(account_status, 'active') = 'deactivated'
-          RETURNING id, name, approval_status, account_status,
+          RETURNING id, name, approval_status, account_status, billing_status, billing_deactivated_at, billing_deactivation_reason,
                     deactivated_at, deactivated_by, deactivated_by_representative_id, deactivated_by_email, reactivated_at, reactivated_by, reactivated_by_representative_id, reactivated_by_email`,
     [companyId, representativeActor(req).id, representativeActor(req).email]
   );
@@ -1246,7 +1355,14 @@ async function setCompanyAccountStatus(
       name: rows[0].name,
       approvalStatus: rows[0].approval_status,
       accountStatus: rows[0].account_status,
-      status: deactivate ? 'deactivated' : 'active',
+      status: deactivate
+        ? 'deactivated'
+        : rows[0].billing_deactivated_at
+          ? 'payment_required'
+          : 'active',
+      billingStatus: rows[0].billing_status,
+      paymentRequired: !!rows[0].billing_deactivated_at,
+      billingDeactivationReason: rows[0].billing_deactivation_reason,
       deactivatedAt: rows[0].deactivated_at,
       deactivatedBy: rows[0].deactivated_by_representative_id || rows[0].deactivated_by,
       reactivatedAt: rows[0].reactivated_at,

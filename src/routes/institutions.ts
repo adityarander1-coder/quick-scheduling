@@ -258,7 +258,7 @@ async function decideJoinRequest(req: Request, res: Response, approve: boolean) 
     const approvalStatus = await getCompanyAccessStatus(jr.requestingCompanyId);
     if (approvalStatus && approvalStatus !== 'approved') {
       res.status(409).json({
-        error: approvalStatus === 'deactivated' ? 'That company is deactivated.' : 'That company is still waiting for Quick Scheduling representative approval.',
+        error: approvalStatus === 'deactivated' ? 'That company is deactivated.' : approvalStatus === 'payment_required' ? 'That company is deactivated until payment is completed.' : 'That company is still waiting for Quick Scheduling representative approval.',
         approvalStatus,
       });
       return;
@@ -405,7 +405,9 @@ router.post('/switch', requireRole('owner'), async (req: Request, res: Response)
     const { rows } = await query(
       `SELECT ib.company_id AS "companyId",
               COALESCE(c.approval_status, 'approved') AS "approvalStatus",
-              COALESCE(c.account_status, 'active') AS "accountStatus"
+              COALESCE(c.account_status, 'active') AS "accountStatus",
+              c.billing_deactivated_at AS "billingDeactivatedAt",
+              c.billing_deactivation_reason AS "billingDeactivationReason"
          FROM institution_branches ib
          JOIN companies c ON c.id = ib.company_id
         WHERE ib.institution_id = $1 AND ib.company_id = $2`,
@@ -415,10 +417,10 @@ router.post('/switch', requireRole('owner'), async (req: Request, res: Response)
       res.status(404).json({ error: 'That branch is not part of this institution.' });
       return;
     }
-    if (target !== home && (rows[0].approvalStatus !== 'approved' || rows[0].accountStatus === 'deactivated')) {
-      const accessStatus = rows[0].accountStatus === 'deactivated' ? 'deactivated' : rows[0].approvalStatus;
+    if (target !== home && (rows[0].approvalStatus !== 'approved' || rows[0].accountStatus === 'deactivated' || rows[0].billingDeactivatedAt)) {
+      const accessStatus = rows[0].accountStatus === 'deactivated' ? 'deactivated' : rows[0].billingDeactivatedAt ? 'payment_required' : rows[0].approvalStatus;
       res.status(403).json({
-        error: companyApprovalBlockedMessage(accessStatus),
+        error: companyApprovalBlockedMessage(accessStatus, rows[0].billingDeactivationReason),
         approvalStatus: accessStatus,
         accountStatus: rows[0].accountStatus,
       });
@@ -463,7 +465,9 @@ async function loadBranchInvite(token: string) {
     `SELECT bi.id, bi.branch_name AS "branchName", bi.email, bi.used_at AS "usedAt",
             bi.expires_at AS "expiresAt", i.legal_name AS "legalName",
             COALESCE(main_company.approval_status, 'approved') AS "mainApprovalStatus",
-            COALESCE(main_company.account_status, 'active') AS "mainAccountStatus"
+            COALESCE(main_company.account_status, 'active') AS "mainAccountStatus",
+            main_company.billing_deactivated_at AS "mainBillingDeactivatedAt",
+            main_company.billing_deactivation_reason AS "mainBillingDeactivationReason"
      FROM branch_invites bi
      JOIN institutions i ON i.id = bi.institution_id
      LEFT JOIN institution_branches main_branch
@@ -484,10 +488,10 @@ router.get('/branch-invite/info', publicLimit(30), async (req: Request, res: Res
       res.status(400).json({ error: INVALID_INVITE });
       return;
     }
-    if (inv.mainApprovalStatus !== 'approved' || inv.mainAccountStatus === 'deactivated') {
-      const accessStatus = inv.mainAccountStatus === 'deactivated' ? 'deactivated' : inv.mainApprovalStatus;
+    if (inv.mainApprovalStatus !== 'approved' || inv.mainAccountStatus === 'deactivated' || inv.mainBillingDeactivatedAt) {
+      const accessStatus = inv.mainAccountStatus === 'deactivated' ? 'deactivated' : inv.mainBillingDeactivatedAt ? 'payment_required' : inv.mainApprovalStatus;
       res.status(403).json({
-        error: companyApprovalBlockedMessage(accessStatus),
+        error: companyApprovalBlockedMessage(accessStatus, inv.mainBillingDeactivationReason),
         approvalStatus: accessStatus,
         accountStatus: inv.mainAccountStatus,
       });
@@ -520,16 +524,16 @@ router.post('/branch-invite/accept', publicLimit(10), async (req: Request, res: 
       res.status(400).json({ error: INVALID_INVITE });
       return;
     }
-    if (inv.mainApprovalStatus !== 'approved' || inv.mainAccountStatus === 'deactivated') {
-      const accessStatus = inv.mainAccountStatus === 'deactivated' ? 'deactivated' : inv.mainApprovalStatus;
+    if (inv.mainApprovalStatus !== 'approved' || inv.mainAccountStatus === 'deactivated' || inv.mainBillingDeactivatedAt) {
+      const accessStatus = inv.mainAccountStatus === 'deactivated' ? 'deactivated' : inv.mainBillingDeactivatedAt ? 'payment_required' : inv.mainApprovalStatus;
       await recordLoginActivity(req, {
         attemptedEmail: inv.email,
         outcome: 'failure',
-        failureReason: accessStatus === 'deactivated' ? 'company_deactivated' : accessStatus === 'rejected' ? 'company_rejected' : 'company_pending',
+        failureReason: accessStatus === 'deactivated' ? 'company_deactivated' : accessStatus === 'payment_required' ? 'company_payment_required' : accessStatus === 'rejected' ? 'company_rejected' : 'company_pending',
         source: 'branch_invite_accept',
       });
       res.status(403).json({
-        error: companyApprovalBlockedMessage(accessStatus),
+        error: companyApprovalBlockedMessage(accessStatus, inv.mainBillingDeactivationReason),
         approvalStatus: accessStatus,
         accountStatus: inv.mainAccountStatus,
       });

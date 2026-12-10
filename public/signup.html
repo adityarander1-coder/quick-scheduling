@@ -22,7 +22,7 @@
       <div class="brand-tile" aria-hidden="true">◈</div>
       <h1>Quick Scheduling</h1>
       <p>Create your company account</p>
-      <p style="font-size:0.9rem;opacity:0.85;margin:0.25rem 0 0">New companies need approval from a Quick Scheduling representative before sign-in. Your 30-day free trial starts after approval.</p>
+      <p style="font-size:0.9rem;opacity:0.85;margin:0.25rem 0 0">New companies need approval from a Quick Scheduling representative before sign-in. After approval, your 30-day free trial starts with no card upfront. Pay when the trial ends or the account will deactivate until payment is completed.</p>
     </div>
     <div class="card">
       <div id="error" class="alert alert-error hidden" role="alert"></div>
@@ -108,7 +108,7 @@
             form.classList.add('hidden');
             var pending = document.getElementById('pending');
             pending.textContent = (result.data && result.data.message) ||
-              'Approval pending. Your company is waiting for approval from a Quick Scheduling representative. You will be able to sign in after it is approved.';
+              'Approval pending. After approval, your 30-day free trial starts with no card upfront. Pay when the trial ends or the account will deactivate until payment is completed.';
             pending.classList.remove('hidden');
           } else {
             showError(result.data && result.data.error ? result.data.error : 'Sign up failed. Please try again.');

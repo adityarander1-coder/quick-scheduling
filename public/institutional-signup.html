@@ -64,7 +64,7 @@
 <header>
   <div class="wordmark">Quick Scheduling</div>
   <h1>Institutional plan — <span class="price">$299/month</span></h1>
-  <p>25 departments included · invoice billing · representative approval required · 30-day free trial after approval</p>
+  <p>25 departments included · representative approval required · 30-day free trial after approval · no card upfront</p>
 </header>
 <main>
   <div class="card">
@@ -156,7 +156,7 @@
       </div>
 
       <button class="submit" type="submit" id="submit">Request approval</button>
-      <div class="smallprint">A Quick Scheduling representative must approve the company before sign-in. No card is collected now; institutions are invoiced after approval and kickoff.</div>
+      <div class="smallprint">A Quick Scheduling representative must approve the company before sign-in. After approval, the 30-day free trial starts with no card upfront. Pay when the trial ends or the account will deactivate until payment is completed.</div>
     </form>
   </div>
   <div style="text-align:center;margin-top:1rem;font-size:13.5px">
@@ -228,7 +228,7 @@
         }
         form.classList.add('hidden');
         var pendingMessage = (result.data && result.data.message) ||
-          'Approval pending. Your company is waiting for approval from a Quick Scheduling representative. You will be able to sign in after it is approved.';
+          'Approval pending. After approval, your 30-day free trial starts with no card upfront. Pay when the trial ends or the account will deactivate until payment is completed.';
         if (mode === 'joining') {
           pendingMessage += result.data.joinRequest && result.data.joinRequest.matched
             ? ' Your request to join ' + institutionName + ' was also sent to the institution admin.'

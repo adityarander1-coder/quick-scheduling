@@ -1,15 +1,17 @@
-// middleware/billing.ts — company billing-status gating.
-// Stripe is the source of truth; webhooks + the daily sync write the columns.
-// Writes are allowed during trial, active, and past_due (grace). Blocked once
-// the account is read_only, suspended, or canceled.
+// middleware/billing.ts — company billing-status information and write gate.
+// Representative approval starts a no-card 30-day trial. Trial/payment
+// deactivation itself is enforced by companyApprovalGate; this gate is a
+// second layer for writes.
 
 import { Request, Response, NextFunction } from 'express';
 import { query } from '../db';
+import { billingPlanOptions } from '../util/stripe';
 
 export type BillingStatus =
   | 'trial'
   | 'active'
   | 'past_due'
+  | 'payment_required'
   | 'read_only'
   | 'suspended'
   | 'canceled';
@@ -21,12 +23,20 @@ export interface BillingInfo {
   graceEndsAt: string | null;
   cancelAtPeriodEnd: boolean;
   hasSubscription: boolean;
-  /** True when the owner never finished card entry (abandoned Stripe Checkout). */
   needsPaymentMethod: boolean;
+  paymentRequired: boolean;
+  paymentEnforcementEnabled: boolean;
+  plan: string | null;
+  plans: ReturnType<typeof billingPlanOptions>;
+  billingDeactivatedAt: string | null;
+  billingDeactivationReason: string | null;
+  billingRestoredAt: string | null;
+  manualDeactivated: boolean;
+  accessAllowed: boolean;
 }
 
 export function writesAllowed(status: BillingStatus): boolean {
-  return status === 'trial' || status === 'active' || status === 'past_due';
+  return status === 'trial' || status === 'active';
 }
 
 function toIso(v: any): string | null {
@@ -39,7 +49,12 @@ function toIso(v: any): string | null {
 export async function loadBillingInfo(companyId: string): Promise<BillingInfo | null> {
   const { rows } = await query(
     `SELECT billing_status, trial_ends_at, current_period_end, grace_ends_at,
-            cancel_at_period_end, stripe_subscription_id
+            cancel_at_period_end, stripe_subscription_id,
+            COALESCE(payment_enforcement_enabled, false) AS payment_enforcement_enabled,
+            billing_plan, billing_deactivated_at, billing_deactivation_reason,
+            billing_restored_at,
+            COALESCE(account_status, 'active') AS account_status,
+            COALESCE(approval_status, 'approved') AS approval_status
      FROM companies WHERE id = $1`,
     [companyId]
   );
@@ -47,8 +62,12 @@ export async function loadBillingInfo(companyId: string): Promise<BillingInfo | 
   const r = rows[0];
   const status = r.billing_status as BillingStatus;
   const hasSubscription = !!r.stripe_subscription_id;
-  const trialExpired =
-    status === 'trial' && r.trial_ends_at && new Date(r.trial_ends_at).getTime() < Date.now();
+  const paymentRequired = !!r.billing_deactivated_at;
+  const canceledButPaidThrough =
+    status === 'canceled' &&
+    !paymentRequired &&
+    r.current_period_end &&
+    new Date(r.current_period_end).getTime() > Date.now();
   return {
     status,
     trialEndsAt: toIso(r.trial_ends_at),
@@ -56,15 +75,38 @@ export async function loadBillingInfo(companyId: string): Promise<BillingInfo | 
     graceEndsAt: toIso(r.grace_ends_at),
     cancelAtPeriodEnd: !!r.cancel_at_period_end,
     hasSubscription,
-    // Card was never collected and the free trial ran out: must finish checkout.
-    needsPaymentMethod: !hasSubscription && (trialExpired || status !== 'trial'),
+    // No card is required during the approved trial. Payment is required
+    // only once the company has actually been billing-deactivated.
+    needsPaymentMethod: paymentRequired,
+    paymentRequired,
+    paymentEnforcementEnabled: !!r.payment_enforcement_enabled,
+    plan: r.billing_plan || null,
+    plans: billingPlanOptions(),
+    billingDeactivatedAt: toIso(r.billing_deactivated_at),
+    billingDeactivationReason: r.billing_deactivation_reason || null,
+    billingRestoredAt: toIso(r.billing_restored_at),
+    manualDeactivated: r.account_status === 'deactivated',
+    accessAllowed:
+      r.approval_status === 'approved' &&
+      r.account_status !== 'deactivated' &&
+      !paymentRequired,
   };
 }
 
+export function billingWritesAllowed(info: BillingInfo): boolean {
+  if (!info.accessAllowed) return false;
+  if (writesAllowed(info.status)) return true;
+  return (
+    info.status === 'canceled' &&
+    !!info.currentPeriodEnd &&
+    new Date(info.currentPeriodEnd).getTime() > Date.now()
+  );
+}
+
 /**
- * Global write gate for /api mutations. Mounted after the session middleware.
- * Exempts /api/auth/* and /api/billing/* (login, webhook, portal, checkout).
- * Reads are never blocked. Non-authenticated requests pass through to requireAuth.
+ * Global write gate for /api mutations. Auth and billing endpoints are
+ * exempt so a billing-locked owner can still pay. Reads are handled by the
+ * company access gate when payment deactivation applies.
  */
 export function billingWriteGate(req: Request, res: Response, next: NextFunction): void {
   const method = req.method.toUpperCase();
@@ -72,7 +114,6 @@ export function billingWriteGate(req: Request, res: Response, next: NextFunction
     next();
     return;
   }
-  // req.path here is relative to the '/api' mount point.
   const p = req.path || '';
   if (p.startsWith('/auth') || p.startsWith('/billing')) {
     next();
@@ -80,7 +121,7 @@ export function billingWriteGate(req: Request, res: Response, next: NextFunction
   }
   const companyId = req.session?.companyId;
   if (!companyId) {
-    next(); // requireAuth downstream returns 401.
+    next();
     return;
   }
   loadBillingInfo(companyId)
@@ -89,12 +130,14 @@ export function billingWriteGate(req: Request, res: Response, next: NextFunction
         next();
         return;
       }
-      if (!writesAllowed(info.status) || info.needsPaymentMethod) {
+      if (!billingWritesAllowed(info)) {
         res.status(402).json({
-          error:
-            'Your workspace billing needs attention. Please update your payment method to keep making changes.',
+          error: info.paymentRequired
+            ? 'Payment is required to restore this company account.'
+            : 'Your workspace billing needs attention. Please update your payment method to keep making changes.',
           billingStatus: info.status,
           needsPaymentMethod: info.needsPaymentMethod,
+          paymentRequired: info.paymentRequired,
         });
         return;
       }
@@ -102,10 +145,6 @@ export function billingWriteGate(req: Request, res: Response, next: NextFunction
     })
     .catch((err) => {
       console.error('[billing] write gate check failed:', err);
-      // Fail closed: a billing outage must not silently allow writes on a
-      // suspended account, nor block a paying account on a transient DB error.
-      // Default to allowing; the daily Stripe sync + webhooks remain the
-      // enforcement path and the UI banner still warns.
       next();
     });
 }
