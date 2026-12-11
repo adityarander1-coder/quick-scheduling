@@ -3219,16 +3219,56 @@
           var nm = roleNameOfUser(u);
           return nm ? 'name:' + nm.toLowerCase() : '';
         }
+        // Department a role option belongs to: the authoritative
+        // job-roles map first, the holding member's own department
+        // as fallback (name-keyed roles have no id).
+        function roleDeptOfOpt(opt, memberDept) {
+          if (opt.id) {
+            var d = roleDeptOf(opt.id);
+            if (d) return String(d);
+          }
+          return memberDept ? String(memberDept) : null;
+        }
+        // Role options, scoped to the chosen department(s) (Deepika,
+        // 2026-12-10): one department chosen shows only that
+        // department's roles; several chosen show the UNION of
+        // theirs; none chosen shows all roles as before. A role held
+        // in several departments shows when ANY of them is chosen.
         function roleOptions() {
           var seen = {}, out = [];
           (sched.members || []).forEach(function (u) {
             var key = roleKeyOfUser(u);
-            if (!key || seen[key]) return;
-            seen[key] = true;
-            out.push({ key: key, id: u.jobRoleId || null, name: roleNameOfUser(u) });
+            if (!key) return;
+            var dept = roleDeptOfOpt({ id: u.jobRoleId || null }, u.departmentId);
+            if (seen[key]) {
+              var ex = seen[key];
+              if (dept && ex.depts.indexOf(dept) === -1) ex.depts.push(dept);
+              return;
+            }
+            var opt = { key: key, id: u.jobRoleId || null, name: roleNameOfUser(u), depts: dept ? [dept] : [] };
+            seen[key] = opt;
+            out.push(opt);
           });
-          out.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
-          return out;
+          var chosen = (sched.deptFilters || []).map(String);
+          var scoped = out.filter(function (o) {
+            if (!chosen.length) return true;
+            if (!o.depts.length) return true; // department unknown — cannot scope it
+            return o.depts.some(function (d) { return chosen.indexOf(d) !== -1; });
+          });
+          scoped.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
+          return scoped;
+        }
+        // Drop selected roles that no longer belong to any chosen
+        // department (union); no department chosen keeps them all.
+        // Skipped until members load, so an empty roster cannot wipe
+        // a remembered selection.
+        function pruneRoleFilterToDepts() {
+          if (!(sched.members || []).length) return;
+          var opts = roleOptions();
+          var set = roleSelSet();
+          if (!set.length) return;
+          var kept = set.filter(function (s) { return opts.some(function (r) { return r.key === s.key; }); });
+          if (kept.length !== set.length) setRoleFilterSet(kept);
         }
         function normRoleSel(v) {
           if (!v) return null;
@@ -3616,6 +3656,10 @@
 
         function renderDeptFilter() {
           var el = $('sched-dept-filter');
+          // Prune selected roles to the chosen department(s) first,
+          // so the button label and menu match the new scope. Every
+          // path that changes the department filter re-renders here.
+          pruneRoleFilterToDepts();
           // View scope: only departments the viewer may see (edit + view access).
           var viewDepts = sched.departments.filter(function (d) { return window.qsCanViewDept(d.id); });
           var roles = roleOptions();
@@ -21440,7 +21484,7 @@ window.qsNpOfferSend = function (btn) {
               return api('/api/job-roles?departmentId=' + encodeURIComponent(d.id)).then(function (r) {
                 var roles = (r.ok && (r.data.jobRoles || r.data.roles)) ? (r.data.jobRoles || r.data.roles) : [];
                 return roles.map(function (role) {
-                  return { id: role.id, name: role.name, deptName: d.name };
+                  return { id: role.id, name: role.name, deptName: d.name, departmentId: d.id };
                 });
               }).catch(function () { return []; });
             })).then(function (lists) {
@@ -21766,8 +21810,29 @@ window.qsNpOfferSend = function (btn) {
             return true;
           }).slice().sort(function (a, b) { return bulkMergedMemberName(a).localeCompare(bulkMergedMemberName(b)); });
         }
-        function bulkMergedRoles() {
-          return (bulkJobRoles || []).slice();
+        // Roles for the merged panels, scoped to the chosen
+        // department(s) (Deepika, 2026-12-10): several chosen show
+        // the UNION of their roles; none chosen shows all roles.
+        function bulkMergedRoles(deptIds) {
+          var all = (bulkJobRoles || []).slice();
+          var chosen = (deptIds || []).map(String);
+          if (!chosen.length) return all;
+          return all.filter(function (r) {
+            if (!r.departmentId) return true; // department unknown — cannot scope it
+            return chosen.indexOf(String(r.departmentId)) !== -1;
+          });
+        }
+        // Drop picked roles that belong to no chosen department.
+        // Unknown roles are kept; an unloaded role list keeps all.
+        function pruneBulkRoles(deptIds, picked) {
+          if (!(deptIds || []).length || !(bulkJobRoles || []).length) return (picked || []).slice();
+          var chosen = deptIds.map(String);
+          return (picked || []).filter(function (id) {
+            var role = null;
+            (bulkJobRoles || []).forEach(function (r) { if (String(r.id) === String(id)) role = r; });
+            if (!role || !role.departmentId) return true;
+            return chosen.indexOf(String(role.departmentId)) !== -1;
+          });
         }
         function bulkMergedRoleLabel(role) {
           return role.deptName ? role.name + ' (' + role.deptName + ')' : role.name;
@@ -21921,11 +21986,15 @@ window.qsNpOfferSend = function (btn) {
               getItems: function () { return bulkMergedDepts().map(function (d) { return { id: d.id, name: d.name }; }); },
               getPicked: function () { return bulkUnpubDepts; },
               setPicked: function (ids) { bulkUnpubDepts = ids; },
-              onChange: function () { loadBulkUnpubPreview(); },
+              onChange: function () {
+                bulkUnpubRoles = pruneBulkRoles(bulkUnpubDepts, bulkUnpubRoles);
+                if (bulkUnpubDropdowns && bulkUnpubDropdowns.roles) bulkUnpubDropdowns.roles.refresh();
+                loadBulkUnpubPreview();
+              },
             }),
             roles: qsMsDropdown({
               btnId: 'bulk-unpub-roles-btn', popId: 'bulk-unpub-roles-pop', allLabel: 'All job roles',
-              getItems: function () { return bulkMergedRoles().map(function (r) { return { id: r.id, name: bulkMergedRoleLabel(r) }; }); },
+              getItems: function () { return bulkMergedRoles(bulkUnpubDepts).map(function (r) { return { id: r.id, name: bulkMergedRoleLabel(r) }; }); },
               getPicked: function () { return bulkUnpubRoles; },
               setPicked: function (ids) { bulkUnpubRoles = ids; },
               onChange: function () { loadBulkUnpubPreview(); },
@@ -22180,11 +22249,15 @@ window.qsNpOfferSend = function (btn) {
               getItems: function () { return bulkMergedDepts().map(function (d) { return { id: d.id, name: d.name }; }); },
               getPicked: function () { return bulkRemoveDepts; },
               setPicked: function (ids) { bulkRemoveDepts = ids; },
-              onChange: function () { loadBulkRemovePreview(); },
+              onChange: function () {
+                bulkRemoveRoles = pruneBulkRoles(bulkRemoveDepts, bulkRemoveRoles);
+                if (bulkRemoveDropdowns && bulkRemoveDropdowns.roles) bulkRemoveDropdowns.roles.refresh();
+                loadBulkRemovePreview();
+              },
             }),
             roles: qsMsDropdown({
               btnId: 'bulk-remove-roles-btn', popId: 'bulk-remove-roles-pop', allLabel: 'All job roles',
-              getItems: function () { return bulkMergedRoles().map(function (r) { return { id: r.id, name: bulkMergedRoleLabel(r) }; }); },
+              getItems: function () { return bulkMergedRoles(bulkRemoveDepts).map(function (r) { return { id: r.id, name: bulkMergedRoleLabel(r) }; }); },
               getPicked: function () { return bulkRemoveRoles; },
               setPicked: function (ids) { bulkRemoveRoles = ids; },
               onChange: function () { loadBulkRemovePreview(); },
@@ -23004,11 +23077,15 @@ window.qsNpOfferSend = function (btn) {
               getItems: function () { return bulkMergedDepts().map(function (d) { return { id: d.id, name: d.name }; }); },
               getPicked: function () { return draftDepts; },
               setPicked: function (ids) { draftDepts = ids; },
-              onChange: function () { loadDraftPreview(); },
+              onChange: function () {
+                draftRoles = pruneBulkRoles(draftDepts, draftRoles);
+                if (draftDropdowns && draftDropdowns.roles) draftDropdowns.roles.refresh();
+                loadDraftPreview();
+              },
             }),
             roles: qsMsDropdown({
               btnId: 'bulk-draft-roles-btn', popId: 'bulk-draft-roles-pop', allLabel: 'All job roles',
-              getItems: function () { return bulkMergedRoles().map(function (r) { return { id: r.id, name: bulkMergedRoleLabel(r) }; }); },
+              getItems: function () { return bulkMergedRoles(draftDepts).map(function (r) { return { id: r.id, name: bulkMergedRoleLabel(r) }; }); },
               getPicked: function () { return draftRoles; },
               setPicked: function (ids) { draftRoles = ids; },
               onChange: function () { loadDraftPreview(); },
@@ -24735,6 +24812,10 @@ window.qsNpOfferSend = function (btn) {
 
         function renderFilters() {
           var el = $('ms-filters');
+          // Prune selected roles to the chosen department(s) first,
+          // so the button label and menu match the new scope. Every
+          // path that changes the department filter re-renders here.
+          pruneRoleFilterToDepts();
           var roles = roleOptions();
           var deptLabel = deptFilters.length ? deptFilters.length + ' department' + (deptFilters.length > 1 ? 's' : '') : 'All departments';
           var shiftLabel = shiftFilters.length ? shiftFilters.length + ' shift' + (shiftFilters.length > 1 ? 's' : '') : 'All shifts';
@@ -24871,16 +24952,56 @@ window.qsNpOfferSend = function (btn) {
           var nm = roleNameOfUser(u);
           return nm ? 'name:' + nm.toLowerCase() : '';
         }
+        // Department a role option belongs to: the per-department
+        // role map first, the holding member's own department as
+        // fallback (name-keyed roles have no id; the map loads
+        // async, so the fallback covers the first paint).
+        function roleDeptOfOpt(opt, memberDept) {
+          if (opt.id) {
+            var m = msJobRoleDept[String(opt.id)] || (window.qsJobRoleDept || {})[String(opt.id)];
+            if (m) return String(m);
+          }
+          return memberDept ? String(memberDept) : null;
+        }
+        // Role options, scoped to the chosen department(s) (Deepika,
+        // 2026-12-10): several chosen show the UNION of their
+        // roles; none chosen shows all roles as before. A role held
+        // in several departments shows when ANY of them is chosen.
         function roleOptions() {
           var seen = {}, out = [];
           (members || []).forEach(function (u) {
             var key = roleKeyOfUser(u);
-            if (!key || seen[key]) return;
-            seen[key] = true;
-            out.push({ key: key, id: u.jobRoleId || null, name: roleNameOfUser(u) });
+            if (!key) return;
+            var dept = roleDeptOfOpt({ id: u.jobRoleId || null }, u.departmentId);
+            if (seen[key]) {
+              var ex = seen[key];
+              if (dept && ex.depts.indexOf(dept) === -1) ex.depts.push(dept);
+              return;
+            }
+            var opt = { key: key, id: u.jobRoleId || null, name: roleNameOfUser(u), depts: dept ? [dept] : [] };
+            seen[key] = opt;
+            out.push(opt);
           });
-          out.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
-          return out;
+          var chosen = (deptFilters || []).map(String);
+          var scoped = out.filter(function (o) {
+            if (!chosen.length) return true;
+            if (!o.depts.length) return true; // department unknown — cannot scope it
+            return o.depts.some(function (d) { return chosen.indexOf(d) !== -1; });
+          });
+          scoped.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
+          return scoped;
+        }
+        // Drop selected roles that no longer belong to any chosen
+        // department (union); no department chosen keeps them all.
+        // Skipped until members load, so an empty roster cannot wipe
+        // a remembered selection.
+        function pruneRoleFilterToDepts() {
+          if (!(members || []).length) return;
+          var opts = roleOptions();
+          var set = roleSelSet();
+          if (!set.length) return;
+          var kept = set.filter(function (s) { return opts.some(function (r) { return r.key === s.key; }); });
+          if (kept.length !== set.length) setRoleFilterSet(kept);
         }
         function normRoleSel(v) {
           if (!v) return null;
@@ -28527,16 +28648,40 @@ window.qsNpOfferSend = function (btn) {
         var nm = acRoleNameOf(u);
         return nm ? 'name:' + nm.toLowerCase() : '';
       }
+      // Role options, scoped to the chosen department (Deepika,
+      // 2026-12-10): a department chosen shows only that
+      // department's roles; none chosen shows all roles as before.
+      // A role held in several departments shows when ANY of them
+      // is chosen. Pruning of the stored selection to the scoped
+      // list already happens in fillRoleFilter below.
       function acRoleOptions() {
         var seen = {}, out = [];
         (acUsers || []).forEach(function (u) {
           var key = acRoleKeyOf(u);
-          if (!key || seen[key]) return;
-          seen[key] = true;
-          out.push({ key: key, id: u.jobRoleId || null, name: acRoleNameOf(u) });
+          if (!key) return;
+          var dept = null;
+          if (u.jobRoleId) {
+            var m = (window.qsJobRoleDept || {})[String(u.jobRoleId)];
+            if (m) dept = String(m);
+          }
+          if (!dept && u.departmentId) dept = String(u.departmentId);
+          if (seen[key]) {
+            var ex = seen[key];
+            if (dept && ex.depts.indexOf(dept) === -1) ex.depts.push(dept);
+            return;
+          }
+          var opt = { key: key, id: u.jobRoleId || null, name: acRoleNameOf(u), depts: dept ? [dept] : [] };
+          seen[key] = opt;
+          out.push(opt);
         });
-        out.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
-        return out;
+        var chosen = acDeptFilter ? [String(acDeptFilter)] : [];
+        var scoped = out.filter(function (o) {
+          if (!chosen.length) return true;
+          if (!o.depts.length) return true; // department unknown — cannot scope it
+          return o.depts.some(function (d) { return chosen.indexOf(d) !== -1; });
+        });
+        scoped.sort(function (a, b) { return a.name.toLowerCase() < b.name.toLowerCase() ? -1 : 1; });
+        return scoped;
       }
       function acRoleSelSet() {
         if (!acRoleSel) return [];
@@ -28644,6 +28789,7 @@ window.qsNpOfferSend = function (btn) {
         if (id === 'dept') {
           acDeptFilter = String(value || '');
           var df = document.getElementById('db-dept-filter'); if (df) df.value = acDeptFilter;
+          fillRoleFilter(); // re-scope roles + prune the selection
         } else if (id === 'show') {
           acShowFilter = String(value || 'all');
           var sf = document.getElementById('db-show-filter'); if (sf) sf.value = acShowFilter;
@@ -30603,7 +30749,7 @@ window.qsNpOfferSend = function (btn) {
         }, true);
       }
       var dbDeptFilterEl = document.getElementById('db-dept-filter');
-      if (dbDeptFilterEl) dbDeptFilterEl.addEventListener('change', function () { acDeptFilter = dbDeptFilterEl.value; saveAcVoFilterValues(); render(); });
+      if (dbDeptFilterEl) dbDeptFilterEl.addEventListener('change', function () { acDeptFilter = dbDeptFilterEl.value; saveAcVoFilterValues(); fillRoleFilter(); render(); });
       var dbShowFilterEl = document.getElementById('db-show-filter');
       if (dbShowFilterEl) dbShowFilterEl.addEventListener('change', function () { acShowFilter = dbShowFilterEl.value; saveAcVoFilterValues(); render(); });
       var dbKindFilterEl = document.getElementById('db-kind-filter');
