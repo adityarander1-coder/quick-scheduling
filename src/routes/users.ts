@@ -1640,6 +1640,31 @@ router.patch('/:id', async (req: Request, res: Response) => {
     }
     if (body.nickname !== undefined) push('nickname', String(body.nickname).trim() || null);
     if (body.phone !== undefined) push('phone', String(body.phone).trim() || null);
+    if (body.email !== undefined) {
+      // Email (Deepika, 2026-12-10): the Edit form now lets an owner or
+      // scheduler correct a member's email — future invites and password
+      // resets go to the new address. Emails are globally unique at
+      // signup, so a clash with any other account is rejected, not
+      // just a clash inside this company.
+      const cleanEmail = String(body.email).trim().toLowerCase();
+      if (!cleanEmail) {
+        res.status(400).json({ error: 'Email cannot be empty.' });
+        return;
+      }
+      if (!EMAIL_RE.test(cleanEmail)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      const { rows: emailClash } = await query(
+        'SELECT id FROM users WHERE lower(email) = lower($1) AND id <> $2 LIMIT 1',
+        [cleanEmail, targetId]
+      );
+      if (emailClash.length) {
+        res.status(409).json({ error: 'That email already belongs to someone else.' });
+        return;
+      }
+      push('email', cleanEmail);
+    }
     if (body.departmentId !== undefined) {
       // Already resolved + validated in the department-scoping block above.
       push('department_id', resolvedDept!.id);

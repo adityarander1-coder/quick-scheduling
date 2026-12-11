@@ -16011,13 +16011,14 @@ window.qsNpOfferSend = function (btn) {
                   <div class="form-row"><label>First name</label><input type="text" id="team-edit-firstname" autocomplete="off"></div>
                   <div class="form-row"><label>Last name</label><input type="text" id="team-edit-lastname" autocomplete="off"></div>
                   <div class="form-row"><label>Nickname</label><input type="text" id="team-edit-nickname" autocomplete="off"></div>
-                  <div class="form-row"><label>Phone</label><input type="tel" id="team-edit-phone" autocomplete="off"></div>
+                  <div class="form-row"><label>Email</label><input type="email" id="team-edit-email" autocomplete="off"></div>
+                  <div class="form-row"><label>Phone <span class="hint">(optional)</span></label><input type="tel" id="team-edit-phone" autocomplete="off"></div>
+                  <div class="form-row" id="team-edit-role-wrap"><label>System role</label><select id="team-edit-role"></select></div>
                   <div class="form-row"><label>Department</label><select id="team-edit-dept"><option value="">— None —</option></select></div>
                   <div class="form-row"><label>Job role</label><select id="team-edit-jobrole"><option value="">— None —</option></select></div>
                   <div id="team-edit-membership-roles" style="grid-column:1/-1"></div>
                   <div class="form-row"><label>End date <span class="hint">Last day on the schedule</span></label><input type="date" id="team-edit-enddate"></div>
-                  <div class="form-row" id="team-edit-role-wrap"><label>System role</label><select id="team-edit-role"></select></div>
-                  <div class="form-row" style="grid-column:1/-1"><label>Special instructions <span class="hint">(optional)</span></label><textarea id="team-edit-instructions" rows="2" maxlength="500" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px" autocomplete="off"></textarea></div>
+                  <div class="form-row" style="grid-column:1/-1"><label>Special instructions <span class="hint">(optional, e.g. prefers nights, no weekends)</span></label><textarea id="team-edit-instructions" rows="2" maxlength="500" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px" autocomplete="off"></textarea></div>
                   <div class="form-row" style="grid-column:1/-1"><label>Profile photo <span class="hint">(optional)</span></label>
                     <div style="display:flex;align-items:center;gap:12px">
                       <img id="team-edit-avatar-preview" class="hidden" style="width:56px;height:56px;border-radius:50%;object-fit:cover" alt="">
@@ -16743,7 +16744,7 @@ window.qsNpOfferSend = function (btn) {
                 // fields are the placement form.)
                 membershipOnlyEdit = !!(u.departmentId && !canEditHome && canEditAnyMembership);
                 var homeFieldIds = ['team-edit-firstname', 'team-edit-lastname', 'team-edit-nickname',
-                  'team-edit-phone', 'team-edit-jobrole', 'team-edit-enddate',
+                  'team-edit-email', 'team-edit-phone', 'team-edit-jobrole', 'team-edit-enddate',
                   'team-edit-instructions', 'team-edit-avatar', 'team-edit-role'];
                 homeFieldIds.forEach(function (id) {
                   var el = $(id);
@@ -16813,6 +16814,7 @@ window.qsNpOfferSend = function (btn) {
                 $('team-edit-firstname').value = u.firstName || '';
                 $('team-edit-lastname').value = u.lastName || '';
                 $('team-edit-nickname').value = u.nickname || '';
+                $('team-edit-email').value = u.email || '';
                 $('team-edit-phone').value = u.phone || '';
                 fillDeptSelect($('team-edit-dept'), u.departmentId,
                   !!(!u.departmentId && window.qsDeptAccess && (window.qsDeptAccess.edit || []).length));
@@ -16821,21 +16823,23 @@ window.qsNpOfferSend = function (btn) {
                 renderEditMembershipRoles(u);
                 $('team-edit-enddate').value = u.endDate || '';
                 $('team-edit-instructions').value = u.specialInstructions || '';
+                // System role (Deepika, 2026-12-10): Edit matches Add —
+                // the role is always shown. Only an owner editing someone
+                // else can change it; everyone else sees it read-only
+                // (the server still refuses role changes from non-owners,
+                // and the submit below never sends a disabled role).
                 var roleWrap = $('team-edit-role-wrap');
                 var roleSelect = $('team-edit-role');
-                if (myRole === 'owner' && u.id !== myUserId) {
-                  roleWrap.classList.remove('hidden');
-                  roleSelect.textContent = '';
-                  ['owner', 'scheduler', 'employee'].forEach(function (r) {
-                    var opt = document.createElement('option');
-                    opt.value = r;
-                    opt.textContent = r.charAt(0).toUpperCase() + r.slice(1);
-                    if (r === u.role) opt.selected = true;
-                    roleSelect.appendChild(opt);
-                  });
-                } else {
-                  roleWrap.classList.add('hidden');
-                }
+                roleWrap.classList.remove('hidden');
+                roleSelect.textContent = '';
+                ['owner', 'scheduler', 'employee'].forEach(function (r) {
+                  var opt = document.createElement('option');
+                  opt.value = r;
+                  opt.textContent = r.charAt(0).toUpperCase() + r.slice(1);
+                  if (r === u.role) opt.selected = true;
+                  roleSelect.appendChild(opt);
+                });
+                roleSelect.disabled = !(myRole === 'owner' && u.id !== myUserId);
                 $('team-edit-section').classList.remove('hidden');
                 $('team-edit-section').scrollIntoView();
               }
@@ -18228,12 +18232,29 @@ window.qsNpOfferSend = function (btn) {
                     avatarData: editAvatarRemoved ? '' : editAvatarData
                   };
                   var roleWrap = $('team-edit-role-wrap');
-                  if (!roleWrap.classList.contains('hidden')) {
+                  if (!roleWrap.classList.contains('hidden') && !$('team-edit-role').disabled) {
                     payload.role = $('team-edit-role').value;
                   }
                   if (!payload.firstName) {
                     showErr(errEl, 'First name cannot be empty.');
                     return;
+                  }
+                  // Email (Deepika, 2026-12-10): the Edit form now shows
+                  // the member's email, same spot as the Add form. Only
+                  // send it when it changed, so an untouched save does
+                  // not rewrite the address or the audit entry.
+                  var editMember = editingId ? memberById(editingId) : null;
+                  var newEmail = $('team-edit-email').value.trim();
+                  if (!newEmail) {
+                    showErr(errEl, 'Email cannot be empty.');
+                    return;
+                  }
+                  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) {
+                    showErr(errEl, 'Please enter a valid email address.');
+                    return;
+                  }
+                  if (editMember && newEmail.toLowerCase() !== String(editMember.email || '').toLowerCase()) {
+                    payload.email = newEmail;
                   }
                   // Place-first (Deepika 2026-11-19): a scheduler saving a
                   // department-less member must pick a department first — the
