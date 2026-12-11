@@ -2873,6 +2873,8 @@
             </label>
           </div>
           <button type="button" id="sched-block-make" class="btn-secondary" style="display:none" title="Make the schedule right here: select blocks and assign team members or shifts">✏️ Make schedule</button>
+          <!-- Residency rules box (Deepika, 2026-12-10): "Make resident schedule" opens the rules box + autofill. Owner/scheduler/admin only, residency companies only — the server enforces both; the button is hidden otherwise. -->
+          <button type="button" id="sched-block-residency" class="btn-secondary" style="display:none" title="Make the resident schedule: rules box and AI autofill for the residency program">🏥 Make resident schedule</button>
           <button type="button" id="sched-upload-btn" class="btn-secondary" title="Add many shifts at once from a spreadsheet or a PDF rota — you check every row before anything is saved">⬆ Upload schedule</button>
           <!-- Publish moved into Bulk Actions (Deepika, 2026-11-10: one publish button — "I will use the publish button in bulk action"). The publish-status strip that used to sit below was removed at her request 2026-11-25. -->
         </div>
@@ -2937,6 +2939,755 @@
         </div>
         <div style="font-size:0.8rem;color:var(--dim);margin-top:6px">Candidates are filtered by job roles — only team members whose job role fits the shift are listed (and in By employee, only shifts that fit the selected people). Tick “Show all” to list everyone. Days someone already has are skipped automatically.</div>
       </div>
+      <!-- Residency rules box + autofill dialog (Deepika, 2026-12-10).
+           Opens from "Make resident schedule" in Block view. Section
+           order is the approved mock: 1. dates first; 2. clinic rules;
+           3. Option 1 — Filling rotations; 4. Option 2 — Filling the
+           blocks; 5. plain-words rules (+ ACGME read-only); 6. Fill
+           and draft. Filling rotations and Filling the blocks are two
+           SEPARATE options — doing one never requires the other. -->
+      <div id="residency-dlg" class="modal-backdrop hidden">
+        <div class="modal" style="width:min(1100px,96vw);max-height:88vh;overflow-y:auto;background:#fff;color:#17242e;border-radius:16px;padding:1.5rem">
+          <div style="display:flex;align-items:center;gap:10px">
+            <h3 style="margin:0;flex:1">🏥 Make resident schedule</h3>
+            <button type="button" id="rd-save-btn" class="btn">Save program rules</button>
+            <button type="button" id="rd-close" class="btn-secondary">Close</button>
+          </div>
+          <p style="font-size:0.92rem;color:var(--dim);margin:0.5rem 0 0">Rules for residency scheduling. The AI autofill and the Task/Email AI planner both use these rules. Hard ACGME/ABIM rules are shown read-only and can never be edited away. Weeks are per resident — every resident in the same PGY gets the same weeks per rotation by default; a per-resident override is an explicit named exception below. Drafts only: nothing publishes automatically.</p>
+          <div id="rd-error" class="alert alert-error hidden" role="alert" style="margin-top:0.8rem"></div>
+          <div id="rd-counts" style="margin-top:0.8rem"></div>
+          <div id="rd-group-warnings" style="margin-top:0.4rem"></div>
+          <div id="rd-range-errors" style="margin-top:0.4rem"></div>
+
+          <div class="sub-card" style="margin-top:0.8rem">
+            <h3 style="margin:0 0 0.4rem">1. Start and end date — pick first</h3>
+            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Fill and draft covers exactly this date range. A year is built only when its whole 52 weeks fall inside the range — if the range ends mid-year, that year is named as not built.</p>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
+              <label style="font-size:0.9rem">Start <input type="date" id="rd-start" style="padding:6px 8px;border:1px solid var(--border);border-radius:8px"></label>
+              <label style="font-size:0.9rem">End <input type="date" id="rd-end" style="padding:6px 8px;border:1px solid var(--border);border-radius:8px"></label>
+            </div>
+          </div>
+
+          <div class="sub-card" style="margin-top:0.8rem">
+            <h3 style="margin:0 0 0.4rem">2. Fill rotations — Clinic rules</h3>
+            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Clinic is a rotation, filled first on its own — a resident on clinic does only clinic that week. Clinic has NO min or max: its weeks come only from a group's cadence. A group of residents does clinic together: give the group a name, tick exactly who belongs, set the cadence (every Nth week, e.g. 5 = weeks 5, 10, 15, 20…), the dates (from–to) and the days of the week (e.g. Mon, Wed, Fri). Autofill only places the group's clinic on the selected days inside the selected dates. You can also ask Task in plain words, e.g. "put Priya, Alex and Jordan in a clinic group".</p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:0.5rem">
+              <label style="font-size:0.9rem">Group name<br><input id="rd-cg-name" type="text" placeholder="Group name (e.g. Tuesday clinic)" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px;min-width:180px"></label>
+              <label style="font-size:0.9rem">Every Nth week<br><input id="rd-cg-cadence" type="number" min="2" max="52" step="1" placeholder="e.g. 5" style="width:80px;padding:0.4rem;border:1px solid var(--border);border-radius:8px"></label>
+              <label style="font-size:0.9rem">From<br><input id="rd-cg-start" type="date" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px"></label>
+              <label style="font-size:0.9rem">To<br><input id="rd-cg-end" type="date" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px"></label>
+            </div>
+            <div id="rd-cg-days" style="display:flex;gap:10px;flex-wrap:wrap;font-size:0.9rem;margin-bottom:0.5rem">
+              <span style="color:var(--dim)">Days:</span>
+              <label><input type="checkbox" data-rd-cg-day="1"> Mon</label>
+              <label><input type="checkbox" data-rd-cg-day="2"> Tue</label>
+              <label><input type="checkbox" data-rd-cg-day="3"> Wed</label>
+              <label><input type="checkbox" data-rd-cg-day="4"> Thu</label>
+              <label><input type="checkbox" data-rd-cg-day="5"> Fri</label>
+              <label><input type="checkbox" data-rd-cg-day="6"> Sat</label>
+              <label><input type="checkbox" data-rd-cg-day="0"> Sun</label>
+              <span style="color:var(--dim)">(blank = every day)</span>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:0.5rem">
+              <input id="rd-cg-search" type="text" placeholder="Search residents…" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px;min-width:180px">
+              <select id="rd-cg-pgy-filter" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px">
+                <option value="">All years</option><option value="PGY-1">PGY-1</option><option value="PGY-2">PGY-2</option><option value="PGY-3">PGY-3</option>
+              </select>
+              <button type="button" id="rd-cg-add" class="btn-secondary">Save group</button>
+              <button type="button" id="rd-cg-cancel" class="btn-secondary hidden">Cancel edit</button>
+            </div>
+            <div id="rd-cg-pick" style="max-height:180px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:0.5rem"></div>
+            <div id="rd-cg-list" style="margin-top:0.5rem"></div>
+          </div>
+
+          <div class="sub-card" style="margin-top:0.8rem">
+            <h3 style="margin:0 0 0.4rem">3. Option 1 — Filling rotations</h3>
+            <p style="font-size:0.92rem;color:var(--dim);margin:0">Pick rotations and fill them — clinic from its groups, other rotations at their minimums (or the weeks you give), in the weeks still free. Weeks filled here are LOCKED: Filling the blocks can never overwrite them. Filling rotations is a separate option — doing it never requires doing Filling the blocks.</p>
+            <label style="display:flex;gap:0.4rem;align-items:center;font-size:0.95rem;margin-top:0.5rem"><input type="radio" name="rd-mode" value="rotations" checked> Fill rotations</label>
+          </div>
+
+          <div class="sub-card" style="margin-top:0.8rem">
+            <h3 style="margin:0 0 0.4rem">4. Option 2 — Filling the blocks</h3>
+            <p style="font-size:0.92rem;color:var(--dim);margin:0">The min/max rules below fill the blocks. It fills only the weeks still empty — weeks already filled by Filling rotations stay exactly as they are. A 4-week block is kept whole where possible; if a fixed rotation interrupts it, the preview says so plainly.</p>
+            <label style="display:flex;gap:0.4rem;align-items:center;font-size:0.95rem;margin-top:0.5rem"><input type="radio" name="rd-mode" value="blocks"> Fill the blocks</label>
+          </div>
+
+          <div class="sub-card" style="margin-top:0.8rem">
+            <h3 style="margin:0 0 0.4rem">5. Program rules</h3>
+            <h4 style="margin:0.6rem 0 0.4rem">Rotations in these rules — pick first</h4>
+            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Pick the rotations from your company's shift types. Only picked rotations appear in the weeks table below and are scheduled by autofill. Removing one later never deletes the shift type itself or past schedules — it only takes it out of these rules (its weeks are cleared, and you rebalance the year to 52).</p>
+            <div id="rd-rotations-pick"><p class="muted">Loading…</p></div>
+            <h4 style="margin:0.8rem 0 0.4rem">Min–max weeks per resident (you give minimums only, never totals)</h4>
+            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">For each rotation, the minimum weeks a resident must get and the maximum weeks they may get. Autofill meets every minimum, respects every maximum, and fills the remaining weeks to 52 on its own — which electives, in what order — never breaking a rule to make a nicer schedule. Block length: some rotations are preferably filled in 4-week blocks — pick 1, 2 or 4 weeks per block per rotation. If the weeks do not divide evenly into the block length, the preview says so instead of silently splitting a block. Clinic is NOT in this table — clinic weeks come only from a group's cadence above.</p>
+            <div id="rd-weeks-wrap"><p class="muted">Loading…</p></div>
+            <h4 style="margin:0.8rem 0 0.4rem">Per-resident exceptions (named overrides)</h4>
+            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Rotations are equal in general — every resident in the same PGY gets the same weeks per rotation. An override is an explicit named exception for one resident.</p>
+            <div id="rd-ov-list"></div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:0.5rem">
+              <label style="font-size:0.9rem">Resident<br><select id="rd-ov-resident" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px"></select></label>
+              <label style="font-size:0.9rem">Rotation<br><select id="rd-ov-rotation" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px"></select></label>
+              <label style="font-size:0.9rem">Weeks<br><input id="rd-ov-weeks" type="number" min="0" max="52" step="1" style="width:80px;padding:0.4rem;border:1px solid var(--border);border-radius:8px"></label>
+              <label style="font-size:0.9rem">Reason<br><input id="rd-ov-reason" type="text" placeholder="Why this resident is different" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px;min-width:200px"></label>
+              <button type="button" id="rd-ov-add" class="btn-secondary">Add exception</button>
+            </div>
+            <h4 style="margin:0.8rem 0 0.4rem">Program rules (plain words, one per line)</h4>
+            <textarea id="rd-plain" rows="4" style="width:100%;padding:8px 12px;border:1px solid var(--border);border-radius:8px" placeholder="e.g. PGY-1: at least 18 weeks wards"></textarea>
+            <div id="rd-conflicts" style="margin-top:0.5rem"></div>
+            <h4 style="margin:0.8rem 0 0.4rem">ACGME / ABIM rules (read-only) 🔒</h4>
+            <div id="rd-hard-list"><p class="muted">Loading…</p></div>
+          </div>
+
+          <div class="sub-card" style="margin-top:0.8rem">
+            <h3 style="margin:0 0 0.4rem">6. Fill and draft</h3>
+            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Pick the year(s), preview, then Fill and draft. Each year is previewed and approved on its own; each year can be rebuilt without touching the others. A hard-rule failure in one year blocks only that year and names it. Draft only — nothing publishes until approved.</p>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:0.5rem">
+              <span style="font-size:0.9rem">Years:</span>
+              <button type="button" class="btn-secondary" data-rd-year="1">Year 1</button>
+              <button type="button" class="btn-secondary" data-rd-year="2">Year 2</button>
+              <button type="button" class="btn-secondary" data-rd-year="3">Year 3</button>
+              <button type="button" class="btn-secondary" id="rd-years-all">All 3 years together</button>
+            </div>
+            <div id="rd-fill-rotations" style="margin-bottom:0.5rem">
+              <p style="font-size:0.92rem;margin:0 0 0.3rem"><strong>Rotations to fill</strong> (Filling rotations only — tick which rotations to fill):</p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:0.3rem">
+                <button type="button" id="rd-rot-all" class="btn-secondary">Select all</button>
+                <button type="button" id="rd-rot-clear" class="btn-secondary">Clear all</button>
+              </div>
+              <div id="rd-rotations-fill"><p class="muted">Loading…</p></div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+              <button type="button" id="rd-af-preview" class="btn">Preview</button>
+              <button type="button" id="rd-af-apply" class="btn-secondary" disabled>Fill and draft</button>
+              <button type="button" id="rd-af-clear" class="btn-secondary">Clear drafts</button>
+            </div>
+            <div id="rd-af-msg" style="margin-top:0.5rem;font-size:0.92rem"></div>
+            <div id="rd-notices" style="margin-top:0.6rem"></div>
+            <div id="rd-af-preview" style="margin-top:0.6rem"></div>
+            <div id="rd-af-drafts" style="margin-top:0.6rem;font-size:0.9rem;color:var(--dim)"></div>
+          </div>
+        </div>
+      </div>
+      <script>
+      (function () {
+        // Residency rules box + autofill dialog (Deepika, 2026-12-10,
+        // corrected): dates first; clinic rules on their own; Filling
+        // rotations and Filling the blocks as two SEPARATE options;
+        // min/max per rotation per resident (minimums only, never
+        // totals); block lengths 1/2/4; years one at a time or all 3
+        // together; end notification naming what was NOT possible and
+        // WHO missed out. Clinic has NO min/max — its weeks come
+        // only from a clinic group's cadence.
+        var loaded = false, data = null, overrides = [];
+        var selectedYears = [1];
+        var editingGroupId = null;
+        function esc(s) {
+          return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+        }
+        function showErr(m) { var e = $('rd-error'); if (e) { e.textContent = m; e.classList.remove('hidden'); } }
+        function hideErr() { var e = $('rd-error'); if (e) e.classList.add('hidden'); }
+        function mode() {
+          var r = document.querySelector('input[name="rd-mode"]:checked');
+          return r ? r.value : 'rotations';
+        }
+        function renderConflicts(list) {
+          var box = $('rd-conflicts');
+          if (!box) return;
+          list = list || [];
+          if (!list.length) { box.innerHTML = ''; return; }
+          box.innerHTML = '<p style="margin:0 0 0.3rem;font-weight:700;color:#991b1b">⚠ ' + list.length + ' rule(s) go against an ACGME/ABIM rule — flagged inactive and ignored by autofill until fixed:</p>' +
+            list.map(function (c) {
+              return '<p style="margin:0.25rem 0;font-size:0.92rem;color:#991b1b">⚠ ' + esc(c.message) + '</p>';
+            }).join('');
+        }
+        var conflictTimer = null;
+        function checkConflictsLive() {
+          if (conflictTimer) clearTimeout(conflictTimer);
+          conflictTimer = setTimeout(function () {
+            var plain = $('rd-plain');
+            if (!plain) return;
+            api('/api/residency-rules/check-conflicts', { method: 'POST', body: JSON.stringify({ plainRules: plain.value, weeks: gatherWeeks(), blockLengths: gatherBlockLengths(), selectedRotations: gatherSelectedRotations() }) }).then(function (r) {
+              if (r.ok) { renderConflicts(r.data.conflicts || []); renderRangeErrors(r.data.rangeErrors || [], r.data.rangeWarnings || []); }
+            }).catch(function () {});
+          }, 500);
+        }
+        function renderRangeErrors(list, warnings) {
+          var box = $('rd-range-errors');
+          if (!box) return;
+          var html = (list || []).map(function (m) {
+            return '<p style="margin:0.3rem 0;font-size:0.92rem;color:#991b1b">⚠ ' + esc(m) + '</p>';
+          }).join('');
+          // Maximum-above-ACGME-maximum notifications: shown right
+          // away, but they do not block autofill (a maximum is a
+          // ceiling — autofill stays inside the cap when it fills).
+          html += (warnings || []).map(function (m) {
+            return '<p style="margin:0.3rem 0;font-size:0.92rem;color:#92400e">⚠ ' + esc(m) + '</p>';
+          }).join('');
+          box.innerHTML = html;
+        }
+        function renderHard() {
+          var box = $('rd-hard-list');
+          if (!box) return;
+          box.innerHTML = (data.hardRules || []).map(function (r) {
+            return '<p style="margin:0.3rem 0;font-size:0.92rem">🔒 ' + esc(r.text) + ' <span style="color:var(--dim)">(' + esc(r.source) + ')</span></p>';
+          }).join('');
+        }
+        function renderCounts() {
+          var box = $('rd-counts');
+          if (!box) return;
+          var c = data.residentCounts || { 'PGY-1': 0, 'PGY-2': 0, 'PGY-3': 0 };
+          var total = (c['PGY-1'] || 0) + (c['PGY-2'] || 0) + (c['PGY-3'] || 0);
+          box.innerHTML = '<p style="margin:0;font-size:0.95rem">Residents in this program (live from the roster — adding or end-dating a resident moves these at once): ' +
+            '<strong>PGY-1 ×' + (c['PGY-1'] || 0) + '</strong> · <strong>PGY-2 ×' + (c['PGY-2'] || 0) + '</strong> · <strong>PGY-3 ×' + (c['PGY-3'] || 0) + '</strong>' +
+            ' — ' + total + ' resident' + (total === 1 ? '' : 's') + ' in total. Autofill builds one equal schedule per resident in each year.</p>';
+          var warn = $('rd-group-warnings');
+          if (warn) {
+            var list = data.groupWarnings || [];
+            warn.innerHTML = list.length
+              ? list.map(function (w) { return '<p style="margin:0.3rem 0;font-size:0.92rem;color:#991b1b">⚠ ' + esc(w) + '</p>'; }).join('')
+              : '';
+          }
+        }
+        function gatherSelectedRotations() {
+          var out = [];
+          document.querySelectorAll('input[data-rd-sel-rot]:checked').forEach(function (c) {
+            out.push(c.getAttribute('data-rd-sel-rot'));
+          });
+          return out;
+        }
+        function renderRotationsPick() {
+          var box = $('rd-rotations-pick');
+          if (!box) return;
+          var selected = data.selectedRotations || [];
+          box.innerHTML = (data.shiftTypes || []).map(function (name) {
+            var on = selected.indexOf(name) >= 0;
+            return '<label style="display:inline-flex;gap:0.35rem;align-items:center;font-size:0.92rem;margin-right:0.9rem"><input type="checkbox" data-rd-sel-rot="' + esc(name) + '"' + (on ? ' checked' : '') + '> ' + esc(name) + '</label>';
+          }).join('') || '<p class="muted" style="margin:0">No shift types yet — add shift types first.</p>';
+          box.querySelectorAll('input[data-rd-sel-rot]').forEach(function (cb) {
+            cb.addEventListener('change', function () { renderWeeks(); renderFillRotations(); updateTotals(); checkConflictsLive(); });
+          });
+          renderFillRotations();
+        }
+        function renderFillRotations() {
+          var box = $('rd-rotations-fill');
+          if (!box) return;
+          var selected = gatherSelectedRotations();
+          var isRot = mode() === 'rotations';
+          box.innerHTML = (data.shiftTypes || []).filter(function (n) { return selected.indexOf(n) >= 0; }).map(function (name) {
+            return '<label style="display:inline-flex;gap:0.35rem;align-items:center;font-size:0.92rem;margin-right:0.9rem"><input type="checkbox" data-rd-fill-rot="' + esc(name) + '"' + (isRot ? ' checked' : '') + (isRot ? '' : ' disabled') + '> ' + esc(name) + '</label>';
+          }).join('') || '<p class="muted" style="margin:0">' + (selected.length ? 'No rotations picked above — tick the rotations in section 5 first.' : 'No rotations picked yet — tick the rotations in section 5 first.') + '</p>';
+          var note = $('rd-fill-rotations');
+          if (note && !isRot) {
+            note.insertAdjacentHTML('beforeend', '<p style="font-size:0.9rem;color:var(--dim);margin:0.3rem 0 0">Filling the blocks fills every selected rotation from the min/max table — these checkboxes are for Filling rotations only.</p>');
+          }
+        }
+        function gatherFillRotations() {
+          var out = [];
+          document.querySelectorAll('input[data-rd-fill-rot]:checked').forEach(function (c) {
+            out.push(c.getAttribute('data-rd-fill-rot'));
+          });
+          return out;
+        }
+        function cellVal(p, name, which) {
+          var cell = data.weeks && data.weeks[p] && data.weeks[p][name];
+          if (cell == null) return '';
+          if (typeof cell === 'number') return which === 'min' ? cell : '';
+          return cell[which] == null ? '' : cell[which];
+        }
+        function renderWeeks() {
+          var wrap = $('rd-weeks-wrap');
+          if (!wrap) return;
+          var pgys = ['PGY-1', 'PGY-2', 'PGY-3'];
+          var selected = gatherSelectedRotations();
+          // Clinic has NO min/max — its weeks come only from a group's
+          // cadence, so it never gets a row in this table.
+          var rows = (data.shiftTypes || []).filter(function (name) { return selected.indexOf(name) >= 0 && name.toLowerCase() !== 'clinic'; });
+          if (!rows.length) {
+            wrap.innerHTML = '<p class="muted" style="margin:0">No rotations picked yet — tick the rotations above first. Only picked rotations appear here and are scheduled by autofill.</p>';
+            updateTotals();
+            return;
+          }
+          var html = '<table style="width:100%;border-collapse:collapse;font-size:0.92rem"><thead><tr><th style="text-align:left;padding:6px;border-bottom:2px solid var(--border)">Rotation</th><th style="padding:6px;border-bottom:2px solid var(--border)">Block</th>' +
+            pgys.map(function (p) { return '<th style="padding:6px;border-bottom:2px solid var(--border)">' + p + ' min–max</th>'; }).join('') + '</tr></thead><tbody>';
+          rows.forEach(function (name) {
+            var bl = (data.blockLengths && data.blockLengths[name] != null) ? Number(data.blockLengths[name]) : 2;
+            html += '<tr><td style="padding:6px;border-bottom:1px solid var(--border)">' + esc(name) + '</td>' +
+              '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><select data-rd-bl="' + esc(name) + '" style="padding:0.3rem;border:1px solid var(--border);border-radius:6px">' +
+              [1, 2, 4].map(function (n) { return '<option value="' + n + '"' + (bl === n ? ' selected' : '') + '>' + n + 'w</option>'; }).join('') + '</select></td>' +
+              pgys.map(function (p) {
+                return '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap">' +
+                  '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="min" value="' + esc(cellVal(p, name, 'min')) + '" placeholder="min" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">–' +
+                  '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="max" value="' + esc(cellVal(p, name, 'max')) + '" placeholder="max" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center"></td>';
+              }).join('') + '</tr>';
+          });
+          html += '</tbody><tfoot>' +
+            '<tr><td style="padding:6px;font-weight:700">Minimums total (must be ≤ 52)</td><td></td>' +
+            pgys.map(function (p) { return '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-min-' + p + '">0</td>'; }).join('') + '</tr>' +
+            '<tr><td style="padding:6px;font-weight:700">Maximums total (must be ≥ 52)</td><td></td>' +
+            pgys.map(function (p) { return '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-max-' + p + '">0</td>'; }).join('') + '</tr>' +
+            '</tfoot></table>';
+          wrap.innerHTML = html;
+          wrap.querySelectorAll('input[data-rd-rot]').forEach(function (inp) {
+            inp.addEventListener('input', updateTotals);
+          });
+          updateTotals();
+        }
+        function updateTotals() {
+          ['PGY-1', 'PGY-2', 'PGY-3'].forEach(function (p) {
+            var mn = 0, mx = 0;
+            document.querySelectorAll('input[data-rd-pgy="' + p + '"][data-rd-which="min"]').forEach(function (inp) { mn += Number(inp.value) || 0; });
+            document.querySelectorAll('input[data-rd-pgy="' + p + '"][data-rd-which="max"]').forEach(function (inp) { mx += Number(inp.value) || 0; });
+            var cmin = $('rd-total-min-' + p);
+            if (cmin) { cmin.textContent = mn; cmin.style.color = mn > 52 ? '#991b1b' : ''; }
+            var cmax = $('rd-total-max-' + p);
+            if (cmax) { cmax.textContent = mx; cmax.style.color = (mx > 0 && mx < 52) ? '#991b1b' : ''; }
+          });
+        }
+        function gatherWeeks() {
+          var weeks = { 'PGY-1': {}, 'PGY-2': {}, 'PGY-3': {} };
+          document.querySelectorAll('input[data-rd-rot]').forEach(function (inp) {
+            var p = inp.getAttribute('data-rd-pgy'), rot = inp.getAttribute('data-rd-rot'), which = inp.getAttribute('data-rd-which');
+            if (!weeks[p][rot]) weeks[p][rot] = { min: 0, max: 52 };
+            weeks[p][rot][which] = inp.value === '' ? (which === 'min' ? 0 : 52) : Number(inp.value);
+          });
+          return weeks;
+        }
+        function gatherBlockLengths() {
+          var out = {};
+          document.querySelectorAll('select[data-rd-bl]').forEach(function (sel) {
+            out[sel.getAttribute('data-rd-bl')] = Number(sel.value);
+          });
+          return out;
+        }
+        function cgCheckedIds() {
+          var out = [];
+          document.querySelectorAll('input[data-rd-cg-member]:checked').forEach(function (c) {
+            out.push(c.getAttribute('data-rd-cg-member'));
+          });
+          return out;
+        }
+        function cgCheckedDays() {
+          var out = [];
+          document.querySelectorAll('input[data-rd-cg-day]:checked').forEach(function (c) {
+            out.push(Number(c.getAttribute('data-rd-cg-day')));
+          });
+          return out;
+        }
+        function renderCgPick() {
+          var pick = $('rd-cg-pick');
+          if (!pick) return;
+          var q = (($('rd-cg-search') || {}).value || '').trim().toLowerCase();
+          var pgy = (($('rd-cg-pgy-filter') || {}).value || '');
+          var checked = {};
+          cgCheckedIds().forEach(function (id) { checked[id] = true; });
+          var list = (data.residents || []).filter(function (x) {
+            if (pgy && x.pgy !== pgy) return false;
+            if (q && (x.name || '').toLowerCase().indexOf(q) < 0) return false;
+            return true;
+          });
+          if (!list.length) { pick.innerHTML = '<p class="muted" style="margin:0.2rem 0">No residents match.</p>'; return; }
+          pick.innerHTML = list.map(function (x) {
+            return '<label style="display:flex;gap:0.4rem;align-items:center;font-size:0.92rem;padding:0.15rem 0"><input type="checkbox" data-rd-cg-member="' + esc(x.id) + '"' + (checked[x.id] ? ' checked' : '') + '> ' + esc(x.name) + ' <span style="color:var(--dim)">(' + esc(x.pgy) + ')</span></label>';
+          }).join('');
+        }
+        function resetCgEditor() {
+          editingGroupId = null;
+          var name = $('rd-cg-name'); if (name) { name.value = ''; name.disabled = false; }
+          var cad = $('rd-cg-cadence'); if (cad) cad.value = '';
+          var st = $('rd-cg-start'); if (st) st.value = '';
+          var en = $('rd-cg-end'); if (en) en.value = '';
+          document.querySelectorAll('input[data-rd-cg-day]').forEach(function (c) { c.checked = false; });
+          document.querySelectorAll('input[data-rd-cg-member]').forEach(function (c) { c.checked = false; });
+          var add = $('rd-cg-add'); if (add) add.textContent = 'Save group';
+          var cancel = $('rd-cg-cancel'); if (cancel) cancel.classList.add('hidden');
+        }
+        function dayNames(days) {
+          if (!days || !days.length) return 'every day';
+          return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].filter(function (_, i) { return days.indexOf(i) >= 0; }).join(', ');
+        }
+        function renderClinicGroups() {
+          var list = $('rd-cg-list');
+          renderCgPick();
+          if (!list) return;
+          var groups = data.clinicGroups || [];
+          if (!groups.length) { list.innerHTML = '<p style="color:var(--dim);font-size:0.9rem;margin:0">No clinic groups yet.</p>'; return; }
+          list.innerHTML = groups.map(function (g) {
+            var bits = [];
+            if (g.cadenceWeeks != null) bits.push('every ' + g.cadenceWeeks + 'th week');
+            if (g.startDate || g.endDate) bits.push((g.startDate || '…') + ' to ' + (g.endDate || '…'));
+            bits.push(dayNames(g.days));
+            return '<p style="margin:0.3rem 0;font-size:0.92rem">👥 <strong>' + esc(g.name) + '</strong> — ' + (g.memberNames || []).map(esc).join(', ') +
+              ' <span style="color:var(--dim)">(' + esc(bits.join('; ')) + ')</span> ' +
+              '<button type="button" class="text-button" data-rd-cg-edit="' + esc(g.id) + '">Edit</button> ' +
+              '<button type="button" class="text-button" data-rd-cg-del="' + esc(g.id) + '">Remove group</button></p>';
+          }).join('');
+          list.querySelectorAll('[data-rd-cg-del]').forEach(function (b) {
+            b.addEventListener('click', function () {
+              api('/api/residency-rules/clinic-groups/' + b.getAttribute('data-rd-cg-del'), { method: 'DELETE' }).then(function (r) {
+                if (r.ok) { data.clinicGroups = (data.clinicGroups || []).filter(function (g) { return String(g.id) !== b.getAttribute('data-rd-cg-del'); }); renderClinicGroups(); }
+                else showErr((r.data && r.data.error) || 'Could not remove the clinic group.');
+              });
+            });
+          });
+          list.querySelectorAll('[data-rd-cg-edit]').forEach(function (b) {
+            b.addEventListener('click', function () {
+              var g = (data.clinicGroups || []).find(function (x) { return String(x.id) === b.getAttribute('data-rd-cg-edit'); });
+              if (!g) return;
+              editingGroupId = String(g.id);
+              var name = $('rd-cg-name'); if (name) { name.value = g.name; name.disabled = true; }
+              var cad = $('rd-cg-cadence'); if (cad) cad.value = g.cadenceWeeks == null ? '' : g.cadenceWeeks;
+              var st = $('rd-cg-start'); if (st) st.value = g.startDate || '';
+              var en = $('rd-cg-end'); if (en) en.value = g.endDate || '';
+              document.querySelectorAll('input[data-rd-cg-day]').forEach(function (c) {
+                c.checked = !!(g.days && g.days.indexOf(Number(c.getAttribute('data-rd-cg-day'))) >= 0);
+              });
+              var search = $('rd-cg-search'); if (search) search.value = '';
+              var filter = $('rd-cg-pgy-filter'); if (filter) filter.value = '';
+              renderCgPick();
+              (g.memberIds || []).forEach(function (id) {
+                var cb = document.querySelector('input[data-rd-cg-member="' + id + '"]');
+                if (cb) cb.checked = true;
+              });
+              var add = $('rd-cg-add'); if (add) add.textContent = 'Save members';
+              var cancel = $('rd-cg-cancel'); if (cancel) cancel.classList.remove('hidden');
+              hideErr();
+            });
+          });
+        }
+        function renderOverrides() {
+          var box = $('rd-ov-list');
+          if (!box) return;
+          if (!overrides.length) { box.innerHTML = '<p style="color:var(--dim);font-size:0.9rem;margin:0">No exceptions. Everyone in a PGY gets the same weeks per rotation.</p>'; return; }
+          box.innerHTML = overrides.map(function (o, i) {
+            var res = (data.residents || []).find(function (r) { return String(r.id) === String(o.userId); });
+            return '<p style="margin:0.3rem 0;font-size:0.92rem">⚑ <strong>' + esc(res ? res.name : o.userId) + '</strong> — ' + esc(o.rotation) + ': ' + esc(o.weeks) + ' weeks <span style="color:var(--dim)">(' + esc(o.reason) + ')</span> ' +
+              '<button type="button" class="text-button" data-rd-ov-del="' + i + '">Remove</button></p>';
+          }).join('');
+          box.querySelectorAll('[data-rd-ov-del]').forEach(function (b) {
+            b.addEventListener('click', function () {
+              overrides.splice(Number(b.getAttribute('data-rd-ov-del')), 1);
+              renderOverrides();
+            });
+          });
+        }
+        function renderNotices(notices, yearsBuilt) {
+          var box = $('rd-notices');
+          if (!box) return;
+          var list = notices || [];
+          if (!list.length) { box.innerHTML = ''; return; }
+          box.innerHTML = '<div style="border:1.5px solid #d97706;background:#fffbeb;border-radius:10px;padding:10px 12px">' +
+            '<p style="margin:0 0 0.4rem;font-weight:700;color:#92400e">⚠ What was NOT possible — read before approving the draft:</p>' +
+            list.map(function (n) {
+              return '<p style="margin:0.25rem 0;font-size:0.92rem;color:#78350f">• ' + esc(n.message) + '</p>';
+            }).join('') +
+            '<p style="margin:0.4rem 0 0;font-size:0.85rem;color:#92400e">This stays visible with the draft until the draft is approved or discarded.</p></div>';
+        }
+        function renderStoredNotices() {
+          var all = [];
+          (data.notices || []).forEach(function (entry) {
+            (entry.items || []).forEach(function (n) { all.push(n); });
+          });
+          renderNotices(all);
+        }
+        function renderDrafts() {
+          var box = $('rd-af-drafts');
+          if (!box) return;
+          api('/api/residency-rules/drafts').then(function (r) {
+            var drafts = (r.ok && r.data && r.data.drafts) ? r.data.drafts : [];
+            if (!drafts.length) { box.textContent = 'No draft blocks saved yet.'; return; }
+            var byYear = {};
+            drafts.forEach(function (d) {
+              byYear[d.academicYear] = byYear[d.academicYear] || { blocks: 0, residents: {}, sources: {} };
+              byYear[d.academicYear].blocks++;
+              byYear[d.academicYear].residents[d.userId] = true;
+              byYear[d.academicYear].sources[d.source || 'block'] = (byYear[d.academicYear].sources[d.source || 'block'] || 0) + 1;
+            });
+            box.textContent = 'Draft blocks saved (draft only — nothing published): ' +
+              Object.keys(byYear).sort().map(function (y) {
+                var s = byYear[y].sources;
+                var src = Object.keys(s).map(function (k) { return s[k] + ' ' + (k === 'rotation' ? 'filled by rotations' : k === 'clinic' ? 'clinic' : 'filled by blocks'); }).join(', ');
+                return 'Year ' + y + ': ' + byYear[y].blocks + ' blocks for ' + Object.keys(byYear[y].residents).length + ' residents (' + src + ')';
+              }).join(' · ') + '.';
+          }).catch(function () { box.textContent = ''; });
+        }
+        function syncYearButtons() {
+          document.querySelectorAll('[data-rd-year]').forEach(function (b) {
+            var y = Number(b.getAttribute('data-rd-year'));
+            var on = selectedYears.indexOf(y) >= 0;
+            b.classList.toggle('btn', on);
+            b.classList.toggle('btn-secondary', !on);
+          });
+          var all = $('rd-years-all');
+          if (all) {
+            var allOn = selectedYears.length === 3;
+            all.classList.toggle('btn', allOn);
+            all.classList.toggle('btn-secondary', !allOn);
+          }
+        }
+        function autofillBody() {
+          return {
+            startDate: ($('rd-start') || {}).value || '',
+            endDate: ($('rd-end') || {}).value || '',
+            mode: mode(),
+            years: selectedYears.slice(),
+            rotations: mode() === 'rotations' ? gatherFillRotations() : [],
+            rotationSpecs: [],
+          };
+        }
+        function load() {
+          api('/api/residency-rules').then(function (r) {
+            if (!r.ok) { showErr((r.data && r.data.error) || 'Could not load program rules.'); return; }
+            data = r.data;
+            overrides = (data.overrides || []).slice();
+            loaded = true;
+            renderHard();
+            renderCounts();
+            renderRotationsPick();
+            renderWeeks();
+            renderClinicGroups();
+            renderOverrides();
+            renderConflicts(data.conflicts || []);
+            renderRangeErrors(data.rangeErrors || [], data.rangeWarnings || []);
+            renderStoredNotices();
+            var plain = $('rd-plain'); if (plain) plain.value = data.plainRules || '';
+            var resSel = $('rd-ov-resident');
+            if (resSel) resSel.innerHTML = (data.residents || []).map(function (x) {
+              return '<option value="' + esc(x.id) + '">' + esc(x.name) + ' (' + esc(x.pgy) + ')</option>';
+            }).join('');
+            var rotSel = $('rd-ov-rotation');
+            if (rotSel) rotSel.innerHTML = (data.shiftTypes || []).map(function (n) {
+              return '<option value="' + esc(n) + '">' + esc(n) + '</option>';
+            }).join('');
+            var start = $('rd-start'), end = $('rd-end');
+            if (start && !start.value) {
+              var d = new Date(); var day = d.getDay(); var shift = day === 0 ? 1 : (8 - day) % 7 || 7;
+              d.setDate(d.getDate() + shift);
+              start.value = d.toISOString().slice(0, 10);
+            }
+            if (end && !end.value) {
+              var e = new Date(start.value + 'T12:00:00Z'); e.setDate(e.getDate() + 364 * 3 - 1);
+              end.value = e.toISOString().slice(0, 10);
+            }
+            syncYearButtons();
+            renderDrafts();
+          }).catch(function () { showErr('Could not load program rules.'); });
+        }
+        function openDlg() {
+          var dlg = $('residency-dlg');
+          if (dlg) dlg.classList.remove('hidden');
+          if (!loaded) load();
+          else { renderStoredNotices(); renderDrafts(); }
+        }
+        function closeDlg() {
+          var dlg = $('residency-dlg');
+          if (dlg) dlg.classList.add('hidden');
+        }
+        var openBtn = $('sched-block-residency');
+        if (openBtn) openBtn.addEventListener('click', openDlg);
+        var closeBtn = $('rd-close');
+        if (closeBtn) closeBtn.addEventListener('click', closeDlg);
+        var dlgEl = $('residency-dlg');
+        if (dlgEl) dlgEl.addEventListener('click', function (ev) { if (ev.target === dlgEl) closeDlg(); });
+        document.querySelectorAll('input[name="rd-mode"]').forEach(function (r) {
+          r.addEventListener('change', function () { renderFillRotations(); });
+        });
+        document.querySelectorAll('[data-rd-year]').forEach(function (b) {
+          b.addEventListener('click', function () {
+            var y = Number(b.getAttribute('data-rd-year'));
+            var i = selectedYears.indexOf(y);
+            if (i >= 0) selectedYears.splice(i, 1); else selectedYears.push(y);
+            if (!selectedYears.length) selectedYears = [y];
+            selectedYears.sort();
+            syncYearButtons();
+          });
+        });
+        var allBtn = $('rd-years-all');
+        if (allBtn) allBtn.addEventListener('click', function () {
+          selectedYears = selectedYears.length === 3 ? [1] : [1, 2, 3];
+          syncYearButtons();
+        });
+        var rotAll = $('rd-rot-all');
+        if (rotAll) rotAll.addEventListener('click', function () {
+          document.querySelectorAll('input[data-rd-fill-rot]').forEach(function (c) { c.checked = true; });
+        });
+        var rotClear = $('rd-rot-clear');
+        if (rotClear) rotClear.addEventListener('click', function () {
+          document.querySelectorAll('input[data-rd-fill-rot]').forEach(function (c) { c.checked = false; });
+        });
+        var saveBtn = $('rd-save-btn');
+        if (saveBtn) saveBtn.addEventListener('click', function () {
+          hideErr();
+          var body = {
+            plainRules: ($('rd-plain') || {}).value || '',
+            weeks: gatherWeeks(),
+            blockLengths: gatherBlockLengths(),
+            selectedRotations: gatherSelectedRotations(),
+            overrides: overrides,
+          };
+          api('/api/residency-rules', { method: 'PUT', body: JSON.stringify(body) }).then(function (r) {
+            if (r.ok) {
+              data.selectedRotations = body.selectedRotations.slice();
+              data.weeks = body.weeks;
+              data.blockLengths = body.blockLengths;
+              data.overrides = overrides.slice();
+              var note = '';
+              if (r.data && r.data.removedRotations && r.data.removedRotations.length) {
+                note = ' Removed from these rules (weeks cleared — shift type and past schedules untouched): ' + r.data.removedRotations.join(', ') + '.';
+                renderRotationsPick();
+                renderWeeks();
+              }
+              pageSuccess('Program rules saved.' + note);
+              renderConflicts((r.data && r.data.conflicts) || []);
+              renderRangeErrors((r.data && r.data.rangeErrors) || [], (r.data && r.data.rangeWarnings) || []);
+            }
+            else showErr((r.data && r.data.error) || 'Could not save program rules.');
+          }).catch(function () { showErr('Could not save program rules.'); });
+        });
+        var cgAdd = $('rd-cg-add');
+        if (cgAdd) cgAdd.addEventListener('click', function () {
+          var memberIds = cgCheckedIds();
+          if (memberIds.length < 2) { showErr('Tick at least 2 residents — a clinic group is added as a whole group, not one resident at a time.'); return; }
+          var cadVal = (($('rd-cg-cadence') || {}).value || '').trim();
+          var body = {
+            memberIds: memberIds,
+            cadenceWeeks: cadVal === '' ? null : Number(cadVal),
+            startDate: (($('rd-cg-start') || {}).value || '') || null,
+            endDate: (($('rd-cg-end') || {}).value || '') || null,
+            days: cgCheckedDays(),
+          };
+          if (editingGroupId) {
+            api('/api/residency-rules/clinic-groups/' + editingGroupId, { method: 'PUT', body: JSON.stringify(body) }).then(function (r) {
+              if (r.ok) {
+                var i = (data.clinicGroups || []).findIndex(function (g) { return String(g.id) === editingGroupId; });
+                if (i >= 0) data.clinicGroups[i] = r.data.clinicGroup;
+                resetCgEditor();
+                hideErr(); renderClinicGroups();
+                pageSuccess('Clinic group "' + r.data.clinicGroup.name + '" saved.');
+              } else showErr((r.data && r.data.error) || 'Could not save the clinic group.');
+            }).catch(function () { showErr('Could not save the clinic group.'); });
+            return;
+          }
+          var name = (($('rd-cg-name') || {}).value || '').trim();
+          if (!name) { showErr('Give the clinic group a name.'); return; }
+          body.name = name;
+          api('/api/residency-rules/clinic-groups', { method: 'POST', body: JSON.stringify(body) }).then(function (r) {
+            if (r.ok) {
+              data.clinicGroups = data.clinicGroups || [];
+              data.clinicGroups.push(r.data.clinicGroup);
+              resetCgEditor();
+              hideErr(); renderClinicGroups();
+              pageSuccess('Clinic group "' + r.data.clinicGroup.name + '" saved with ' + r.data.clinicGroup.memberNames.length + ' residents.');
+            } else showErr((r.data && r.data.error) || 'Could not save the clinic group.');
+          }).catch(function () { showErr('Could not save the clinic group.'); });
+        });
+        var cgCancel = $('rd-cg-cancel');
+        if (cgCancel) cgCancel.addEventListener('click', function () { resetCgEditor(); renderCgPick(); hideErr(); });
+        var cgSearch = $('rd-cg-search');
+        if (cgSearch) cgSearch.addEventListener('input', renderCgPick);
+        var cgFilter = $('rd-cg-pgy-filter');
+        if (cgFilter) cgFilter.addEventListener('change', renderCgPick);
+        var addOv = $('rd-ov-add');
+        if (addOv) addOv.addEventListener('click', function () {
+          var res = $('rd-ov-resident').value, rot = $('rd-ov-rotation').value;
+          var wks = Number($('rd-ov-weeks').value), reason = ($('rd-ov-reason').value || '').trim();
+          if (!res || !rot || isNaN(wks) || !reason) { showErr('An exception needs a resident, a rotation, weeks, and a reason.'); return; }
+          if (overrides.some(function (o) { return String(o.userId) === String(res) && o.rotation === rot; })) {
+            showErr('There is already an exception for that resident and rotation — remove it first to change it.');
+            return;
+          }
+          overrides.push({ userId: res, rotation: rot, weeks: wks, reason: reason });
+          $('rd-ov-weeks').value = ''; $('rd-ov-reason').value = '';
+          hideErr(); renderOverrides();
+        });
+        var plainTa = $('rd-plain');
+        if (plainTa) plainTa.addEventListener('input', checkConflictsLive);
+        var previewBtn = $('rd-af-preview');
+        if (previewBtn) previewBtn.addEventListener('click', function () {
+          var msg = $('rd-af-msg'); var prev = $('rd-af-preview'); var applyBtn = $('rd-af-apply');
+          if (msg) msg.textContent = 'Building preview…';
+          if (prev) prev.innerHTML = '';
+          if (applyBtn) applyBtn.disabled = true;
+          renderNotices([]);
+          api('/api/residency-rules/autofill/preview', { method: 'POST', body: JSON.stringify(autofillBody()) }).then(function (r) {
+            if (!r.ok) {
+              var fails = (r.data && r.data.failures) || [(r.data && r.data.error) || 'Autofill could not run.'];
+              if (msg) { msg.innerHTML = '<strong style="color:#991b1b">No draft was written — a hard rule would break:</strong><br>• ' + fails.map(esc).join('<br>• '); }
+              renderNotices((r.data && r.data.notices) || []);
+              return;
+            }
+            var d = r.data;
+            var countsLine = d.residentCounts
+              ? 'Built for ' + d.residentsBuilt + ' resident' + (d.residentsBuilt === 1 ? '' : 's') + ' in Year' + (d.yearsBuilt.length > 1 ? 's ' : ' ') + d.yearsBuilt.join(', ') +
+                ' (PGY-1 ×' + (d.residentCounts['PGY-1'] || 0) + ', PGY-2 ×' + (d.residentCounts['PGY-2'] || 0) + ', PGY-3 ×' + (d.residentCounts['PGY-3'] || 0) + ').'
+              : '';
+            if (msg) {
+              msg.innerHTML = '<strong style="color:#166534">Preview is valid.</strong> ' + esc(countsLine) + ' Check below, then Fill and draft.' +
+                ((d.ignoredConflicts && d.ignoredConflicts.length) ? '<br><span style="color:#991b1b">⚠ ' + d.ignoredConflicts.length + ' conflicting rule(s) are flagged inactive and were ignored by this autofill.</span>' : '') +
+                ((d.warnings && d.warnings.length) ? '<br><span style="color:#92400e">⚠ ' + d.warnings.map(esc).join('<br>⚠ ') + '</span>' : '') +
+                ((d.yearsSkipped && d.yearsSkipped.length) ? '<br><span style="color:#991b1b">⚠ ' + d.yearsSkipped.map(function (y) { return esc(y.reason); }).join(' ') + '</span>' : '');
+            }
+            renderNotices(d.notices || []);
+            if (applyBtn) applyBtn.disabled = false;
+            if (prev) {
+              prev.innerHTML = d.residents.map(function (res) {
+                return res.years.map(function (y) {
+                  var counts = Object.entries(y.counts).filter(function (kv) { return kv[1] > 0; }).map(function (kv) { return kv[0] + ' ' + kv[1] + 'w'; }).join(', ');
+                  var srcNote = (y.blocks || []).some(function (b) { return b.source === 'rotation' || b.source === 'clinic'; })
+                    ? ' <span style="color:#1d4ed8">(weeks filled by rotations stay locked — blocks cannot overwrite them)</span>' : '';
+                  var clinicLine = (y.clinicWeeks || []).length
+                    ? ' <span style="color:#166534">Clinic (separate pass): ' + y.clinicWeeks.map(function (c) { return c.startDate + '–' + c.endDate + ' (' + c.weeks + 'w)'; }).join(', ') + '</span>' : '';
+                  var grp = res.clinicGroup ? ' <span style="color:#1d4ed8">👥 Clinic group: ' + esc(res.clinicGroup.name) + '</span>' : '';
+                  var ov = (y.overridesApplied || []).length
+                    ? ' <span style="color:#92400e">⚑ Exception: ' + y.overridesApplied.map(function (o) { return o.rotation + ' ' + o.weeks + 'w (' + esc(o.reason) + ')'; }).join('; ') + '</span>' : '';
+                  var fillLine = (y.fill || []).length
+                    ? '<br><span style="color:var(--dim);font-size:0.85rem">Fill: ' + y.fill.map(function (f) { return f.rotation + ' ' + f.final + 'w (' + esc(f.reason) + ')'; }).join('; ') + '</span>' : '';
+                  return '<p style="margin:0.3rem 0;font-size:0.9rem"><strong>' + esc(res.name) + '</strong>' + grp + ' — Year ' + y.academicYear + ' (' + esc(y.pgy) + ', from ' + esc(y.startDate) + '): ' + esc(counts) + ' — total 52 weeks.' + clinicLine + ov + srcNote + fillLine + '</p>';
+                }).join('');
+              }).join('');
+            }
+          }).catch(function () { if (msg) msg.textContent = 'Autofill preview failed — try again.'; });
+        });
+        var applyBtn = $('rd-af-apply');
+        if (applyBtn) applyBtn.addEventListener('click', function () {
+          var msg = $('rd-af-msg');
+          api('/api/residency-rules/autofill/apply', { method: 'POST', body: JSON.stringify(autofillBody()) }).then(function (r) {
+            if (!r.ok) {
+              var fails = (r.data && r.data.failures) || [(r.data && r.data.error) || 'Autofill could not run.'];
+              if (msg) msg.innerHTML = '<strong style="color:#991b1b">No draft was written:</strong><br>• ' + fails.map(esc).join('<br>• ');
+              renderNotices((r.data && r.data.notices) || []);
+              return;
+            }
+            if (msg) msg.innerHTML = '<strong style="color:#166534">Draft saved: ' + r.data.blocks + ' blocks for ' + r.data.residents + ' residents in Year' + (r.data.yearsBuilt.length > 1 ? 's ' : ' ') + r.data.yearsBuilt.join(', ') + '. Draft only — nothing published. The other years are untouched.</strong>';
+            renderNotices(r.data.notices || []);
+            applyBtn.disabled = true;
+            renderDrafts();
+            // Refresh the stored notices so they stay visible with the draft.
+            api('/api/residency-rules').then(function (rr) { if (rr.ok) { data.notices = rr.data.notices; } }).catch(function () {});
+          }).catch(function () { if (msg) msg.textContent = 'Applying the draft failed — try again.'; });
+        });
+        var clearBtn = $('rd-af-clear');
+        if (clearBtn) clearBtn.addEventListener('click', function () {
+          var years = selectedYears.slice();
+          var done = 0;
+          years.forEach(function (yr) {
+            api('/api/residency-rules/drafts?academicYear=' + yr, { method: 'DELETE' }).then(function (r) {
+              done++;
+              if (done === years.length) {
+                var m = $('rd-af-msg'); if (m) m.textContent = 'Year' + (years.length > 1 ? 's ' : ' ') + years.join(', ') + ' draft blocks cleared (notices cleared too). The other years are untouched.';
+                renderNotices([]); renderDrafts();
+              }
+            });
+          });
+        });
+        // Employees never see the button (server enforces too).
+        setTimeout(function () {
+          if (window.currentRole === 'employee') {
+            var b = $('sched-block-residency');
+            if (b) b.classList.add('hidden');
+          }
+        }, 1200);
+      })();
+      </script>
       <div id="sched-import-modal" class="modal-backdrop hidden">
         <div class="modal" style="max-width:680px;width:94vw">
           <h3>📥 Import schedule from a file</h3>
@@ -7829,10 +8580,30 @@
             return sched.deptFilters.indexOf(memberDeptId(m.id)) !== -1;
           });
         }
+        // Residency "Make resident schedule" button (Deepika,
+        // 2026-12-10): Block view only, owner/scheduler only,
+        // residency companies only. The server enforces the same
+        // on every endpoint; this only hides the button.
+        var residencyBtnState = null; // null = unknown, true/false = known
+        function syncResidencyBtn() {
+          var btn = $('sched-block-residency');
+          if (!btn) return;
+          var show = sched.view === 'block'
+            && (window.currentRole === 'owner' || window.currentRole === 'scheduler')
+            && residencyBtnState === true;
+          btn.style.display = show ? '' : 'none';
+          if (residencyBtnState === null && (window.currentRole === 'owner' || window.currentRole === 'scheduler')) {
+            residencyBtnState = false; // fetch once; retry on next view change if it fails
+            api('/api/residency-rules').then(function (r) {
+              if (r.ok && r.data && r.data.residencyProgram) { residencyBtnState = true; syncResidencyBtn(); }
+            }).catch(function () { residencyBtnState = null; });
+          }
+        }
         function syncBlockSels() {
           var show = sched.view === 'block';
           var bo = $('sched-block-opts');
           if (bo) bo.style.display = show ? '' : 'none';
+          syncResidencyBtn();
           var mw = $('sched-block-mode-wrap'), fw = $('sched-block-member-wrap');
           if (mw) mw.style.display = show ? 'flex' : 'none';
           if (fw) fw.style.display = (show && schedBlockMode === 'employee') ? 'flex' : 'none';

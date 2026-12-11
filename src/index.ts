@@ -26,6 +26,7 @@ import notificationsRouter from './routes/notifications';
 import pushRouter from './routes/push';
 import credentialsRouter from './routes/credentials';
 import integrationsRouter from './routes/integrations';
+import residencyRulesRouter from './routes/residencyRules';
 import inboundRouter from './routes/inbound';
 import { calendarFeedMeRouter, calendarFeedPublicRouter } from './routes/calendarFeed';
 import { billingRouter, handleBillingWebhook, startBillingSync } from './routes/billing';
@@ -135,6 +136,7 @@ app.use('/api/notifications', notificationsRouter);
 app.use('/api/push', pushRouter);
 app.use('/api/credentials', credentialsRouter);
 app.use('/api/integrations', integrationsRouter);
+app.use('/api/residency-rules', residencyRulesRouter);
 
 // Public-page privacy switch (Deepika, 2026-12-08): while testing, anonymous
 // visitors see only the private-testing page. The full information page is

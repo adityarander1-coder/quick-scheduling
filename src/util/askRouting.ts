@@ -207,15 +207,31 @@ export function collectNameProblems(
       if (c.fromPerson) personFields.push([c, 'fromPerson']);
       if (c.toPerson) personFields.push([c, 'toPerson']);
     }
+    // Clinic groups (Deepika, 2026-12-10): every member name in the
+    // group is resolved exactly, like a person field — a bare last
+    // name or an unknown member is a clarification, never a guess.
+    if (c.action === 'create_clinic_group' && Array.isArray(c.members)) {
+      c.members.forEach((_m: any, i: number) => {
+        if (c.members[i]) personFields.push([c, `members[${i}]`]);
+      });
+    }
     if (['assign', 'assign_recurring', 'set_staffing_target', 'add_rotation', 'close_open_slots', 'add_open_slots'].includes(c.action) && c.shiftType) shiftFields.push([c, 'shiftType']);
   }
   for (const [c, f] of personFields) {
-    const m = matchName(c[f], memberNames);
-    if (m.status === 'exact') { c[f] = m.name; continue; }
+    // A bracketed field ("members[0]") reads/writes one element of
+    // an array field — a clinic group's member list.
+    const bracket = /^(\w+)\[(\d+)\]$/.exec(f);
+    const raw = bracket ? c[bracket[1]]?.[Number(bracket[2])] : c[f];
+    const m = matchName(raw, memberNames);
+    if (m.status === 'exact') {
+      if (bracket) c[bracket[1]][Number(bracket[2])] = m.name;
+      else c[f] = m.name;
+      continue;
+    }
     if (m.status === 'suggestions') {
-      problems.push({ text: `Which team member do you mean by "${c[f]}"?`, options: m.names });
+      problems.push({ text: `Which team member do you mean by "${raw}"?`, options: m.names });
     } else {
-      problems.push({ text: `I don't see a team member named "${c[f]}". Check the spelling, or pick one:`, options: memberNames.slice(0, 10) });
+      problems.push({ text: `I don't see a team member named "${raw}". Check the spelling, or pick one:`, options: memberNames.slice(0, 10) });
     }
   }
   for (const [c, f] of shiftFields) {

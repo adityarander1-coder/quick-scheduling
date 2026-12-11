@@ -1,0 +1,1384 @@
+// routes/residencyRules.ts — Residency program rules box + AI autofill
+// (Deepika, 2026-12-10, corrected). Rules are per company. The rules box
+// opens from the "Make resident schedule" button in Block view for owners,
+// schedulers and department admins (schedulers with department edit
+// access — there is no separate 'admin' session role in this app);
+// employees cannot see it at all (403 on every endpoint here).
+// Autofill writes DRAFT blocks only — nothing publishes automatically.
+// Residents advance one PGY per academic year of the run (PGY-3 repeats).
+//
+// Two SEPARATE options (Deepika, 2026-12-10 — doing one never requires
+// doing the other):
+//   * "Filling rotations" — pick rotations (and clinic groups, dates,
+//     days) and fill them. Clinic is filled first, on its own, from
+//     each group's cadence. Weeks filled here are LOCKED.
+//   * "Filling the blocks" — the min/max rules fill the blocks. It
+//     skips locked weeks entirely and never overwrites them; it only
+//     fills weeks still empty.
+// At the end of a run, a notification says plainly what was NOT
+// possible — rotations that could not be filled, minimums that could
+// not be met, weeks left empty, 4-week blocks that had to be
+// interrupted, residents who could not be placed, and WHO missed out
+// on a rotation (resident + rotation + reason). It stays visible with
+// the draft until the draft is approved or discarded.
+
+import { Router, Request, Response } from 'express';
+import { query, withTransaction } from '../db';
+import { requireAuth, requireRole } from '../middleware/auth';
+import {
+  HARD_RULES,
+  WeeksTable,
+  Range,
+  FillChoice,
+  FillFailure,
+  RuleOverride,
+  ClinicGroup,
+  loadProgramRules,
+  loadClinicGroups,
+  createClinicGroup,
+  updateClinicGroupMembers,
+  asRange,
+  clinicGroupForResident,
+  clinicGroupWarnings,
+  programRulesSummary,
+  validateWeeksTable,
+  validateMinMaxRanges,
+  validateMinMaxWarnings,
+  validateOverride,
+  validateCadence,
+  validateGroupDatesDays,
+  detectPlainRuleConflicts,
+  validatePlanAgainstHardRules,
+  validateYearAgainstHardRules,
+  effectiveYearRanges,
+  fillYearRanges,
+  buildYearPlan,
+  blockLengthOf,
+  cadenceClinicCount,
+  cadenceWeekPositions,
+  countResidentsByPgy,
+  isClinicRotation,
+  isIcuRotation,
+  isNightFloatRotation,
+  pgyOfJobRole,
+  mondayOf,
+  isoDate,
+  addDays,
+} from '../util/residencyRules';
+
+const router = Router();
+
+const PGYS = ['PGY-1', 'PGY-2', 'PGY-3'];
+
+/** One impossible item in the end notification (Deepika, 2026-12-10):
+ * plain words, with WHO missed out and why. */
+export interface NoticeItem {
+  kind: 'unmet-minimum' | 'empty-weeks' | 'interrupted-block' | 'skipped-clinic-week' | 'missed-rotation' | 'uneven-block' | 'year-skipped' | 'over-max' | 'hard-rule';
+  message: string;
+  residentName?: string;
+  rotation?: string;
+  year: number;
+}
+
+async function companyShiftTypeNames(companyId: string): Promise<string[]> {
+  const { rows } = await query(
+    'SELECT name FROM shift_types WHERE company_id = $1 AND is_active = true ORDER BY sort_order, name',
+    [companyId],
+  );
+  return rows.map((r: any) => String(r.name));
+}
+
+async function companyResidents(companyId: string): Promise<any[]> {
+  const { rows } = await query(
+    `SELECT u.id, TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS name,
+            u.first_name AS "firstName", u.last_name AS "lastName",
+            COALESCE(jr.name, u.job_role) AS "jobRoleName", u.job_role_id AS "jobRoleId"
+     FROM users u LEFT JOIN job_roles jr ON jr.id = u.job_role_id
+     WHERE u.company_id = $1 AND u.is_active = true AND u.role = 'employee'
+     ORDER BY u.last_name, u.first_name`,
+    [companyId],
+  );
+  return rows.filter((u: any) => pgyOfJobRole(u.jobRoleName));
+}
+
+function nextPgy(pgy: string, yearsAhead: number): string {
+  const n = Math.min(3, Number(pgy.slice(-1)) + yearsAhead);
+  return `PGY-${n}`;
+}
+
+interface ResidentPlan {
+  userId: string;
+  name: string;
+  startPgy: string;
+  clinicGroup: { id: string; name: string } | null;
+  years: {
+    academicYear: number;
+    pgy: string;
+    startDate: string;
+    counts: Record<string, number>;
+    blocks: { rotation: string; startDate: string; endDate: string; weeks: number; source: 'rotation' | 'block' | 'clinic' }[];
+    /** Clinic weeks, separate from the other rotations. */
+    clinicWeeks: { startDate: string; endDate: string; weeks: number; days?: number[] }[];
+    overridesApplied: RuleOverride[];
+    /** The AI's chosen fill — which rotations got the extra weeks and why. */
+    fill: FillChoice[];
+  }[];
+  totalCounts: Record<string, number>;
+}
+
+/** One rotation the director asked Filling rotations to fill. */
+export interface RotationFillSpec {
+  rotation: string;
+  /** Residents to fill for — default: every resident whose PGY has this rotation in the rules. */
+  residentIds?: string[];
+  /** PGY to fill for — default: every PGY that has this rotation in the rules. */
+  pgy?: string;
+  /** Date window to place it in — default: the whole year. */
+  startDate?: string;
+  endDate?: string;
+  /** Days of the week (0-6, 0 = Sunday) — only with dates. */
+  days?: number[];
+  /** Weeks to place — default: the rotation's minimum for that PGY. */
+  weeks?: number;
+}
+
+/** Locked weeks for one resident in one year: week index (0-51 from the
+ * year's Monday) -> rotation already filling that week. Weeks already
+ * filled are locked — the filler skips them and never overwrites them. */
+interface LockedYear {
+  weekMap: Map<number, string>;
+  counts: Record<string, number>;
+  total: number;
+}
+
+/** Load the locked weeks for one resident in one year from the draft
+ * blocks whose source is in `keepSources`. Rows of other sources are
+ * the ones this run will replace, so they do not lock anything. */
+async function loadLockedYear(
+  companyId: string, userId: string, academicYear: number, yearStart: Date, keepSources: string[],
+): Promise<LockedYear> {
+  const { rows } = await query(
+    `SELECT rotation_name AS rotation, start_date::text AS "startDate", weeks, source
+     FROM residency_draft_blocks
+     WHERE company_id = $1 AND user_id = $2 AND status = 'draft' AND academic_year = $3
+       AND source = ANY($4::text[])`,
+    [companyId, userId, academicYear, keepSources],
+  );
+  const weekMap = new Map<number, string>();
+  const counts: Record<string, number> = {};
+  for (const row of rows) {
+    const rot = String(row.rotation);
+    const startIdx = Math.round((new Date(String(row.startDate) + 'T12:00:00Z').getTime() - yearStart.getTime()) / (7 * 24 * 60 * 60 * 1000));
+    const weeks = Number(row.weeks) || 0;
+    for (let k = 0; k < weeks; k++) {
+      const idx = startIdx + k;
+      if (idx < 0 || idx >= 52) continue;
+      if (!weekMap.has(idx)) {
+        weekMap.set(idx, rot);
+        counts[rot] = (counts[rot] || 0) + 1;
+      }
+    }
+  }
+  return { weekMap, counts, total: weekMap.size };
+}
+
+/** Does a week (its 7 dates, Monday first) fall inside a group's dates
+ * and on one of its selected days? A week counts when at least one of
+ * its dates is inside the range and on a selected day. */
+function weekInGroupWindow(weekMonday: Date, startDate?: string | null, endDate?: string | null, days?: number[] | null): boolean {
+  for (let k = 0; k < 7; k++) {
+    const d = addDays(weekMonday, k);
+    const s = isoDate(d);
+    if (startDate && s < startDate) continue;
+    if (endDate && s > endDate) continue;
+    if (days && days.length && !days.includes(d.getDay())) continue;
+    return true;
+  }
+  return false;
+}
+
+/** Clinic cadence positions for one resident in one year, honouring the
+ * group's dates and days (Deepika, 2026-12-10): only cadence weeks
+ * inside the group's dates and on its selected days are placed. */
+function clinicPositionsForResident(
+  group: ClinicGroup | null, yearStart: Date,
+): { positions: number[]; skippedOutOfWindow: number } {
+  if (!group || group.cadenceWeeks == null) return { positions: [], skippedOutOfWindow: 0 };
+  const raw = cadenceWeekPositions(group.cadenceWeeks);
+  const positions: number[] = [];
+  let skippedOutOfWindow = 0;
+  for (const pos of raw) {
+    if (group.startDate || group.endDate || (group.days && group.days.length)) {
+      if (!weekInGroupWindow(addDays(yearStart, pos * 7), group.startDate, group.endDate, group.days)) {
+        skippedOutOfWindow++;
+        continue;
+      }
+    }
+    positions.push(pos);
+  }
+  return { positions, skippedOutOfWindow };
+}
+
+/** Place `weeks` of one rotation into the free weeks of a year, in
+ * `blockLen`-week chunks, earliest free run first (contiguous where
+ * possible). Returns the blocks placed and how many weeks could not
+ * be placed. `free` is the set of week indices still empty. */
+function placeRotationWeeks(
+  rotation: string, weeks: number, blockLen: number, free: Set<number>,
+): { blocks: { startWeek: number; weeks: number }[]; placed: number } {
+  const blocks: { startWeek: number; weeks: number }[] = [];
+  let placed = 0;
+  let left = weeks;
+  while (left > 0) {
+    // Earliest contiguous free run of blockLen (or whatever is left).
+    const want = Math.min(blockLen, left);
+    const sorted = [...free].sort((a, b) => a - b);
+    let runStart = -1;
+    for (const s of sorted) {
+      let ok = true;
+      for (let k = 0; k < want; k++) if (!free.has(s + k)) { ok = false; break; }
+      if (ok) { runStart = s; break; }
+    }
+    if (runStart >= 0) {
+      for (let k = 0; k < want; k++) free.delete(runStart + k);
+      blocks.push({ startWeek: runStart, weeks: want });
+      placed += want;
+      left -= want;
+    } else if (sorted.length) {
+      // No contiguous run: take single free weeks (flagged by the caller).
+      const s = sorted[0];
+      free.delete(s);
+      blocks.push({ startWeek: s, weeks: 1 });
+      placed += 1;
+      left -= 1;
+    } else break;
+  }
+  return { blocks, placed };
+}
+
+async function buildPreview(
+  companyId: string,
+  opts: {
+    startDate: string;
+    endDate: string;
+    mode: 'rotations' | 'blocks';
+    years: number[];
+    rotations?: string[];
+    rotationSpecs?: RotationFillSpec[];
+  },
+): Promise<{
+  ok: boolean;
+  failures: string[];
+  plans: ResidentPlan[];
+  notices: NoticeItem[];
+  warnings: string[];
+  residents: any[];
+  residentCounts: Record<string, number>;
+  yearsBuilt: number[];
+  yearsSkipped: { year: number; reason: string }[];
+}> {
+  const rules = await loadProgramRules(companyId);
+  const failures: string[] = [];
+  const notices: NoticeItem[] = [];
+  const warnings: string[] = [];
+  const residents = await companyResidents(companyId);
+  const residentCounts = countResidentsByPgy(residents);
+  const empty = { ok: false, failures, plans: [] as ResidentPlan[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[] };
+  if (!residents.length) {
+    failures.push('No residents with a PGY-1, PGY-2 or PGY-3 job role were found — add residents with PGY job roles first.');
+    return empty;
+  }
+  const groups = await loadClinicGroups(companyId);
+  const groupOf = (userId: string): ClinicGroup | null => clinicGroupForResident(groups, userId);
+  const shiftTypeNames = await companyShiftTypeNames(companyId);
+  const clinicName = shiftTypeNames.find((n) => isClinicRotation(n)) || 'Clinic';
+  const knownShiftTypes = new Set(shiftTypeNames.map((s) => s.toLowerCase()));
+  let runStart: Date;
+  try {
+    runStart = mondayOf(opts.startDate);
+  } catch {
+    failures.push('Pick a valid start date for the autofill.');
+    return empty;
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(opts.endDate || '')) {
+    failures.push('Pick a valid end date for the autofill.');
+    return empty;
+  }
+  if (opts.endDate < opts.startDate) {
+    failures.push('The end date is before the start date.');
+    return empty;
+  }
+  const years = [...new Set((opts.years || []).map(Number))].filter((y) => y >= 1 && y <= 3).sort();
+  if (!years.length) {
+    failures.push('Pick at least one academic year (1, 2 or 3) to build.');
+    return empty;
+  }
+  // The schedule is made YEAR BY YEAR (Deepika, 2026-12-10): each year
+  // stands on its own and can be rebuilt without touching the others.
+  // Fill and draft covers exactly the date range picked first: a year
+  // is built only when its whole 52 weeks fall inside the range.
+  const yearStartOf = (y: number): Date => addDays(runStart, (y - 1) * 364);
+  const yearsSkipped: { year: number; reason: string }[] = [];
+  const yearsToBuild: number[] = [];
+  for (const y of years) {
+    const ys = yearStartOf(y);
+    const ye = addDays(ys, 363);
+    if (isoDate(ye) > opts.endDate) {
+      yearsSkipped.push({ year: y, reason: `Year ${y} runs ${isoDate(ys)} to ${isoDate(ye)} — past the end date ${opts.endDate}, so it was not built. Widen the end date to build it.` });
+      notices.push({ kind: 'year-skipped', message: `Year ${y} was not built — its 52 weeks run past the end date ${opts.endDate}. Widen the end date to build it.`, year: y });
+    } else yearsToBuild.push(y);
+  }
+  if (!yearsToBuild.length) {
+    failures.push('The date range is too short for a whole academic year (52 weeks) — widen the start or end date.');
+    return { ...empty, yearsSkipped, notices };
+  }
+  // Only picked rotations are scheduled (Deepika, 2026-12-10 — the
+  // director selects rotations FIRST; unselected rotations are never
+  // scheduled by autofill).
+  const selected = new Set((rules.selectedRotations || []).map((s) => s.toLowerCase()));
+  if (!selected.size) {
+    failures.push('No rotations are selected in the rules box — pick the rotations for these rules first.');
+    return { ...empty, yearsSkipped, notices };
+  }
+  if (opts.mode === 'rotations') {
+    const ticked = (opts.rotations || []).map(String);
+    if (!ticked.length) {
+      failures.push('Tick at least one rotation to fill — only ticked rotations are filled.');
+      return { ...empty, yearsSkipped, notices };
+    }
+    for (const t of ticked) {
+      if (!knownShiftTypes.has(t.toLowerCase())) failures.push(`"${t}" is not a shift type in this company — it cannot be filled.`);
+      else if (!selected.has(t.toLowerCase())) failures.push(`"${t}" is not selected in the rules box — pick it in the rotations for these rules first.`);
+    }
+    if (failures.length) return { ...empty, yearsSkipped, notices };
+  }
+  // A rule needing more residents than the year has must be said
+  // BEFORE autofill runs: a clinic group covering residents who are
+  // no longer active residents fails here, naming the group.
+  failures.push(...clinicGroupWarnings(groups, residents));
+  // Min/max range violations notify right away and block autofill for
+  // the year until fixed (Deepika, 2026-12-10): a violation blocks
+  // only the years that need its PGY (a run-total violation blocks
+  // every year). Clinic weeks come only from group cadences, so the
+  // clinic weeks already spoken for by cadence count against the 52.
+  const clinicPerPgy: Record<string, number> = {};
+  for (const g of groups) {
+    if (g.cadenceWeeks == null) continue;
+    const count = cadenceClinicCount(g.cadenceWeeks);
+    for (const id of g.memberIds) {
+      const r = residents.find((x: any) => String(x.id) === String(id));
+      if (!r) continue;
+      const p = pgyOfJobRole(r.jobRoleName)!;
+      clinicPerPgy[p] = Math.max(clinicPerPgy[p] || 0, count);
+    }
+  }
+  const yearPgyOf = (r: any, academicYear: number): string => nextPgy(pgyOfJobRole(r.jobRoleName)!, academicYear - 1);
+  const neededPgys = new Set<string>();
+  for (const y of yearsToBuild) for (const r of residents) neededPgys.add(yearPgyOf(r, y));
+  for (const re of validateMinMaxRanges(rules.weeks, clinicPerPgy)) {
+    if (re.pgy === null || neededPgys.has(re.pgy)) failures.push(re.message);
+  }
+  // A maximum above an ACGME maximum is a notification, not a block
+  // (Deepika, 2026-12-10): the run still proceeds, and the warnings
+  // ride along with the preview so she sees them right away.
+  for (const w of validateMinMaxWarnings(rules.weeks)) {
+    if (w.pgy === null || neededPgys.has(w.pgy)) warnings.push(w.message);
+  }
+  if (opts.mode === 'blocks') {
+    const hasExplicitValue = (pgy: string): boolean => {
+      const year = rules.weeks[pgy] || {};
+      for (const [rot, cell] of Object.entries(year)) {
+        if (!selected.has(rot.toLowerCase())) continue;
+        const r = asRange(cell);
+        if (r.min > 0 || r.max < 52) return true;
+      }
+      return false;
+    };
+    for (const pgy of neededPgys) {
+      if (!hasExplicitValue(pgy)) failures.push(`${pgy} has no min or max set in the rules box — set its minimums first.`);
+    }
+  }
+  if (failures.length) return { ...empty, yearsSkipped, notices };
+
+  // Drafts already saved for years NOT in this run (this resident's own
+  // totals — caps and cumulative minimums are judged per resident
+  // against saved drafts + this preview). Years in this run are built
+  // in order and feed each other the same way.
+  const savedByResidentYear = new Map<string, Map<number, { counts: Record<string, number>; weekList: string[] }>>();
+  {
+    const { rows: savedRows } = await query(
+      `SELECT user_id AS "userId", rotation_name AS rotation, weeks, academic_year AS "academicYear",
+              start_date::text AS "startDate"
+       FROM residency_draft_blocks
+       WHERE company_id = $1 AND status = 'draft' AND NOT (academic_year = ANY($2::int[]))
+       ORDER BY user_id, academic_year, start_date`,
+      [companyId, yearsToBuild],
+    );
+    for (const row of savedRows) {
+      const uid = String(row.userId);
+      let byYear = savedByResidentYear.get(uid);
+      if (!byYear) { byYear = new Map(); savedByResidentYear.set(uid, byYear); }
+      const y = Number(row.academicYear);
+      let entry = byYear.get(y);
+      if (!entry) { entry = { counts: {}, weekList: [] }; byYear.set(y, entry); }
+      entry.counts[String(row.rotation)] = (entry.counts[String(row.rotation)] || 0) + Number(row.weeks);
+      for (let i = 0; i < Number(row.weeks); i++) entry.weekList.push(String(row.rotation));
+    }
+  }
+  const savedOtherCounts = (uid: string): Record<string, number> => {
+    const out: Record<string, number> = {};
+    for (const entry of (savedByResidentYear.get(uid) || new Map<number, { counts: Record<string, number>; weekList: string[] }>()).values()) {
+      for (const [rot, n] of Object.entries(entry.counts)) out[rot] = (out[rot] || 0) + n;
+    }
+    return out;
+  };
+  const noteSavedYear = (uid: string, academicYear: number, counts: Record<string, number>, weekList: string[]): void => {
+    let byYear = savedByResidentYear.get(uid);
+    if (!byYear) { byYear = new Map(); savedByResidentYear.set(uid, byYear); }
+    byYear.set(academicYear, { counts: { ...counts }, weekList: [...weekList] });
+  };
+
+  const plans: ResidentPlan[] = [];
+  const planByResident = new Map<string, ResidentPlan>();
+  const getPlan = (r: any): ResidentPlan => {
+    const uid = String(r.id);
+    let p = planByResident.get(uid);
+    if (!p) {
+      p = {
+        userId: uid, name: String(r.name), startPgy: pgyOfJobRole(r.jobRoleName)!,
+        clinicGroup: (() => { const g = groupOf(uid); return g ? { id: g.id, name: g.name } : null; })(),
+        years: [], totalCounts: {},
+      };
+      planByResident.set(uid, p);
+      plans.push(p);
+    }
+    return p;
+  };
+
+  for (const academicYear of yearsToBuild) {
+    const yearStart = yearStartOf(academicYear);
+    for (const r of residents) {
+      const startPgy = pgyOfJobRole(r.jobRoleName)!;
+      const pgy = yearPgyOf(r, academicYear);
+      const plan = getPlan(r);
+      const myGroup = groupOf(String(r.id));
+      const myOverrides = rules.overrides.filter((o) => String(o.userId) === String(r.id));
+      const uid = String(r.id);
+
+      if (opts.mode === 'rotations') {
+        // Filling rotations: locked weeks are the 'block' drafts
+        // already saved for this year (this run replaces the
+        // 'rotation' and 'clinic' drafts). Only ticked rotations are
+        // filled; each is placed in the weeks still free.
+        const locked = await loadLockedYear(companyId, uid, academicYear, yearStart, ['block']);
+        const free = new Set<number>();
+        for (let i = 0; i < 52; i++) if (!locked.weekMap.has(i)) free.add(i);
+        const blocks: ResidentPlan['years'][number]['blocks'] = [];
+        const clinicWeeksOut: ResidentPlan['years'][number]['clinicWeeks'] = [];
+        const counts: Record<string, number> = {};
+        const ticked = (opts.rotations || []).map(String);
+        const specOf = (rot: string): RotationFillSpec | undefined =>
+          (opts.rotationSpecs || []).find((s) => s.rotation.toLowerCase() === rot.toLowerCase());
+        for (const rot of ticked) {
+          const spec = specOf(rot);
+          if (isClinicRotation(rot)) {
+            // Clinic is filled first, on its own, from the group's
+            // cadence — never from a min/max range. A spec naming a
+            // PGY or residents applies only to them; without a group
+            // and without a spec, clinic is simply not for this
+            // resident — no notice, no fill.
+            const specTargetsMe =
+              !spec || ((spec.pgy === undefined || spec.pgy === pgy) &&
+                (spec.residentIds === undefined || spec.residentIds.includes(uid)));
+            if (!specTargetsMe) continue;
+            if (!myGroup) {
+              if (spec && spec.weeks) {
+                const placed = placeClinicBySpec(rot, spec, yearStart, free, blocks, counts);
+                if (placed < spec.weeks) {
+                  notices.push({
+                    kind: 'missed-rotation', residentName: plan.name, rotation: rot, year: academicYear,
+                    message: `${plan.name} did not get ${rot} — only ${placed} of ${spec.weeks} weeks could be placed in the dates given; the other weeks are already filled.`,
+                  });
+                }
+              }
+              continue;
+            }
+            const { positions, skippedOutOfWindow } = clinicPositionsForResident(myGroup, yearStart);
+            if (skippedOutOfWindow > 0) {
+              notices.push({
+                kind: 'skipped-clinic-week', residentName: plan.name, rotation: rot, year: academicYear,
+                message: `${plan.name}: ${skippedOutOfWindow} clinic week${skippedOutOfWindow === 1 ? '' : 's'} of clinic group "${myGroup.name}" fall outside the group's dates or days, so they were not placed.`,
+              });
+            }
+            let placedCount = 0;
+            for (const pos of positions) {
+              if (!free.has(pos)) {
+                notices.push({
+                  kind: 'skipped-clinic-week', residentName: plan.name, rotation: rot, year: academicYear,
+                  message: `${plan.name}: clinic week ${pos + 1} of clinic group "${myGroup.name}" was skipped — that week is already filled with ${locked.weekMap.get(pos)}.`,
+                });
+                continue;
+              }
+              free.delete(pos);
+              blocks.push({
+                rotation: rot,
+                startDate: isoDate(addDays(yearStart, pos * 7)),
+                endDate: isoDate(addDays(yearStart, (pos + 1) * 7 - 1)),
+                weeks: 1, source: 'clinic',
+              });
+              counts[rot] = (counts[rot] || 0) + 1;
+              placedCount++;
+            }
+            // Collapse consecutive clinic weeks for the preview.
+            for (const b of blocks.filter((x) => x.rotation === rot && x.source === 'clinic')) {
+              clinicWeeksOut.push({ startDate: b.startDate, endDate: b.endDate, weeks: b.weeks, days: myGroup.days || undefined });
+            }
+            void placedCount;
+            continue;
+          }
+          // Any other rotation: fill its minimum for this PGY (or the
+          // weeks in the spec), in its block length, in the weeks
+          // still free — earliest first, or inside the spec's dates.
+          // A spec naming a PGY or residents applies only to them;
+          // without a spec, a rotation with no minimum for this PGY
+          // is simply not for this resident — no notice, no fill.
+          const specTargetsMe =
+            !spec || ((spec.pgy === undefined || spec.pgy === pgy) &&
+              (spec.residentIds === undefined || spec.residentIds.includes(uid)));
+          if (!specTargetsMe) continue;
+          const inRules = rules.weeks[pgy]?.[rot] || rules.weeks[pgy]?.[Object.keys(rules.weeks[pgy] || {}).find((k) => k.toLowerCase() === rot.toLowerCase()) || ''];
+          const range = inRules ? asRange(inRules) : { min: 0, max: 52 };
+          const want = spec?.weeks ?? range.min;
+          if (!spec && want <= 0) continue; // not for this PGY — skip silently
+          const blockLen = blockLengthOf(rules.blockLengths || {}, rot);
+          // Restrict to the spec's date window when given.
+          const windowFree = new Set<number>();
+          if (spec?.startDate || spec?.endDate) {
+            for (const idx of free) {
+              const monday = addDays(yearStart, idx * 7);
+              if (weekInGroupWindow(monday, spec.startDate || null, spec.endDate || null, spec.days || null)) windowFree.add(idx);
+            }
+          } else {
+            for (const idx of free) windowFree.add(idx);
+          }
+          const { blocks: placedBlocks, placed } = placeRotationWeeks(rot, want, blockLen, windowFree);
+          for (const pb of placedBlocks) {
+            for (let k = 0; k < pb.weeks; k++) free.delete(pb.startWeek + k);
+            blocks.push({
+              rotation: rot,
+              startDate: isoDate(addDays(yearStart, pb.startWeek * 7)),
+              endDate: isoDate(addDays(yearStart, (pb.startWeek + pb.weeks) * 7 - 1)),
+              weeks: pb.weeks, source: 'rotation',
+            });
+            counts[rot] = (counts[rot] || 0) + pb.weeks;
+          }
+          if (placed < want) {
+            notices.push({
+              kind: 'missed-rotation', residentName: plan.name, rotation: rot, year: academicYear,
+              message: `${plan.name} did not get all of ${rot} — only ${placed} of ${want} weeks could be placed${spec?.startDate || spec?.endDate ? ' in the dates given' : ''}; the other weeks are already filled.`,
+            });
+          }
+          // A fill above the rotation's maximum is notified, not
+          // silently kept: the director asked for these weeks (or
+          // the minimum says so) and the maximum says otherwise.
+          if ((counts[rot] || 0) > range.max) {
+            notices.push({
+              kind: 'over-max', residentName: plan.name, rotation: rot, year: academicYear,
+              message: `${plan.name}: "${rot}" was filled for ${counts[rot]} weeks — above its maximum of ${range.max} weeks. Lower the maximum or fill fewer weeks.`,
+            });
+          }
+        }
+        if (!blocks.length) {
+          notices.push({
+            kind: 'missed-rotation', residentName: plan.name, year: academicYear,
+            message: `${plan.name} got no rotations filled in Year ${academicYear} — every week was already filled or nothing could be placed.`,
+          });
+          continue;
+        }
+        const weekList: string[] = new Array(52).fill('');
+        for (const b of blocks) {
+          const idx = Math.round((new Date(b.startDate + 'T12:00:00Z').getTime() - yearStart.getTime()) / (7 * 24 * 60 * 60 * 1000));
+          for (let k = 0; k < b.weeks; k++) weekList[idx + k] = b.rotation;
+        }
+        for (const [rot, n] of Object.entries(counts)) plan.totalCounts[rot] = (plan.totalCounts[rot] || 0) + n;
+        plan.years.push({
+          academicYear, pgy, startDate: isoDate(yearStart), counts,
+          blocks: [...blocks].sort((a, b) => a.startDate.localeCompare(b.startDate)),
+          clinicWeeks: clinicWeeksOut,
+          overridesApplied: [], fill: [],
+        });
+        noteSavedYear(uid, academicYear, counts, weekList);
+        continue;
+      }
+
+      // Filling the blocks: the min/max rules fill the blocks. Weeks
+      // already filled by Filling rotations are LOCKED — blocks skip
+      // them entirely and never overwrite them.
+      const locked = await loadLockedYear(companyId, uid, academicYear, yearStart, ['rotation', 'clinic']);
+      const yearRanges: Record<string, Range> = {};
+      for (const [rot, cell] of Object.entries(rules.weeks[pgy] || {})) {
+        if (selected.has(rot.toLowerCase())) yearRanges[rot] = asRange(cell);
+      }
+      const { mins, maxes, applied } = effectiveYearRanges(yearRanges, myOverrides);
+      // Clinic is its own pass, filled first; group members share one
+      // cadence count. Clinic has NO min/max — its weeks come only
+      // from the group's cadence.
+      let clinicFixed: number | undefined;
+      let clinicMin = 0;
+      let clinicMax = 52 - locked.total;
+      let clinicPositions: number[] | null = null;
+      let futureClinicMin = 0;
+      if (myGroup) {
+        if (!knownShiftTypes.has(clinicName.toLowerCase()) && !shiftTypeNames.some((n) => isClinicRotation(n))) {
+          notices.push({
+            kind: 'missed-rotation', residentName: plan.name, rotation: clinicName, year: academicYear,
+            message: `${plan.name} is in clinic group "${myGroup.name}" but there is no Clinic shift type in this company — add a Clinic shift type first.`,
+          });
+          continue;
+        }
+        const { positions, skippedOutOfWindow } = clinicPositionsForResident(myGroup, yearStart);
+        // Clinic weeks already locked (e.g. from an earlier Filling
+        // rotations run) count toward this year's cadence: only the
+        // shortfall vs the cadence count is still to place, at
+        // cadence positions not already locked. Placing the full
+        // cadence on top of locked clinic weeks would double-count
+        // clinic (a resident with 14 locked clinic weeks and a
+        // 10-week cadence ended up with 21).
+        const lockedClinic = locked.counts[clinicName] || 0;
+        const shortfall = Math.max(0, positions.length - lockedClinic);
+        const placeablePositions = positions.filter((pos) => !locked.weekMap.has(pos)).slice(0, shortfall);
+        clinicPositions = placeablePositions;
+        clinicFixed = placeablePositions.length;
+        clinicMin = clinicFixed;
+        clinicMax = clinicFixed;
+        if (skippedOutOfWindow > 0) {
+          notices.push({
+            kind: 'skipped-clinic-week', residentName: plan.name, rotation: clinicName, year: academicYear,
+            message: `${plan.name}: ${skippedOutOfWindow} clinic week${skippedOutOfWindow === 1 ? '' : 's'} of clinic group "${myGroup.name}" fall outside the group's dates or days, so they were not placed.`,
+          });
+        }
+        for (let y = academicYear + 1; y <= 3; y++) futureClinicMin += cadenceClinicCount(myGroup.cadenceWeeks ?? 0);
+      }
+      const futureMins: Record<string, number> = {};
+      for (let y = academicYear + 1; y <= 3; y++) {
+        const fpgy = nextPgy(pgy, y - academicYear);
+        for (const [rot, cell] of Object.entries(rules.weeks[fpgy] || {})) {
+          if (selected.has(rot.toLowerCase())) futureMins[rot] = (futureMins[rot] || 0) + asRange(cell).min;
+        }
+      }
+      let filled: { counts: Record<string, number>; clinicCount: number; fill: FillChoice[]; flags: string[] };
+      try {
+        filled = fillYearRanges({
+          mins, maxes,
+          clinicMin, clinicMax, clinicFixed,
+          academicYear,
+          savedOther: savedOtherCounts(uid),
+          futureMins, futureClinicMin,
+          lockedCounts: locked.counts, lockedTotal: locked.total,
+          blockLengths: rules.blockLengths || {},
+        });
+      } catch (e: any) {
+        const f = e as FillFailure & Error;
+        const msg = f?.message || 'the year cannot be filled inside the min–max ranges.';
+        notices.push({
+          kind: 'unmet-minimum', residentName: plan.name, year: academicYear,
+          message: `${plan.name} (${pgy}, Year ${academicYear}) could not be filled: ${msg}`,
+        });
+        if (f?.unmet) for (const u of f.unmet) notices.push({ kind: 'unmet-minimum', residentName: plan.name, year: academicYear, message: `${plan.name}: ${u}` });
+        if (f?.emptyWeeks) notices.push({ kind: 'empty-weeks', residentName: plan.name, year: academicYear, message: `${plan.name}: ${f.emptyWeeks} week${f.emptyWeeks === 1 ? '' : 's'} were left empty — no rotation had room left to fill them.` });
+        if (f?.overMax) for (const o of f.overMax) notices.push({ kind: 'over-max', residentName: plan.name, rotation: o.rotation, year: academicYear, message: `${plan.name}: "${o.rotation}" already has ${o.locked} filled weeks — above its maximum of ${o.max}. Lower the maximum or clear those filled weeks.` });
+        continue;
+      }
+      // Total counts for this year = filler counts + locked weeks +
+      // clinic (cadence). The filler counts exclude locked weeks.
+      const otherWeeks: Record<string, number> = { ...filled.counts };
+      const yearPlan = buildYearPlan({
+        otherWeeks, clinicPositions, clinicName,
+        locked: locked.weekMap, blockLengths: rules.blockLengths || {},
+      });
+      for (const flag of yearPlan.flags) {
+        const kind: NoticeItem['kind'] = /interrupted/i.test(flag) ? 'interrupted-block' : /skipped/i.test(flag) ? 'skipped-clinic-week' : 'uneven-block';
+        notices.push({ kind, residentName: plan.name, year: academicYear, message: `${plan.name} (${pgy}, Year ${academicYear}): ${flag}` });
+      }
+      const weekList = yearPlan.weeks;
+      const counts: Record<string, number> = {};
+      for (const w of weekList) counts[w] = (counts[w] || 0) + 1;
+      for (const [rot, n] of Object.entries(counts)) plan.totalCounts[rot] = (plan.totalCounts[rot] || 0) + n;
+      const blocks = yearPlan.blocks.map((b) => ({
+        rotation: b.rotation,
+        startDate: isoDate(addDays(yearStart, b.startWeek * 7)),
+        endDate: isoDate(addDays(yearStart, (b.startWeek + b.weeks) * 7 - 1)),
+        weeks: b.weeks,
+        source: b.source,
+      }));
+      plan.years.push({
+        academicYear,
+        pgy,
+        startDate: isoDate(yearStart),
+        counts,
+        blocks,
+        clinicWeeks: yearPlan.clinicWeeks.map((b) => ({
+          startDate: isoDate(addDays(yearStart, b.startWeek * 7)),
+          endDate: isoDate(addDays(yearStart, (b.startWeek + b.weeks) * 7 - 1)),
+          weeks: b.weeks,
+          days: myGroup?.days || undefined,
+        })),
+        overridesApplied: applied,
+        fill: filled.fill,
+      });
+      for (const flag of filled.flags) {
+        notices.push({ kind: 'uneven-block', residentName: plan.name, year: academicYear, message: `${plan.name} (${pgy}, Year ${academicYear}): ${flag}` });
+      }
+      // Per-year hard rules for this year standing alone. A failure
+      // blocks only this resident's year — the draft is not written
+      // for it, and the notice names the resident and the rule.
+      const yearFailures = validateYearAgainstHardRules(counts, weekList);
+      if (yearFailures.length) {
+        plan.years.pop();
+        for (const [rot, n] of Object.entries(counts)) plan.totalCounts[rot] = (plan.totalCounts[rot] || 0) - n;
+        notices.push({
+          kind: 'hard-rule', residentName: plan.name, year: academicYear,
+          message: `${plan.name} (${pgy}, Year ${academicYear}) was not drafted — a hard rule would break: ${yearFailures.join(' ')}`,
+        });
+        continue;
+      }
+      noteSavedYear(uid, academicYear, counts, weekList);
+    }
+  }
+
+  // Collapse identical notice lines (the same split block flagged
+  // once per chunk, the same clinic week skipped twice): the end
+  // notification lists each impossible item once, with its reason.
+  const dedupeNotices = (): void => {
+    const seen = new Set<string>();
+    for (let i = notices.length - 1; i >= 0; i--) {
+      const n = notices[i];
+      const key = [n.kind, n.residentName || '', n.year || '', n.rotation || '', n.message].join('|');
+      if (seen.has(key)) notices.splice(i, 1);
+      else seen.add(key);
+    }
+  };
+  dedupeNotices();
+  const yearsBuilt = [...new Set(plans.flatMap((p) => p.years.map((y) => y.academicYear)))].sort();
+  if (!plans.some((p) => p.years.length)) {
+    // Nothing could be built at all — the run failed, not just
+    // flagged. The notices already name what was not possible.
+    return { ok: false, failures: failures.length ? failures : ['Nothing could be built — see the notices for what was not possible.'], plans: [], notices, warnings, residents, residentCounts, yearsBuilt: [], yearsSkipped };
+  }
+  // The 3-year picture (Deepika, 2026-12-10 — the three yearly
+  // schedules together): caps (ICU 6 months, night float 4 months
+  // total) are judged whenever they can be seen — this run's years
+  // plus the drafts already saved for the other years. The cumulative
+  // MINIMUMS (30 months clinical, 10 months outpatient, ...) are
+  // judged only when the whole picture exists (all three years have
+  // drafts or this run) — one year alone can legitimately have
+  // 0 elective weeks. Caps and minimums are per resident, so they
+  // are judged per resident against that resident's own totals. A
+  // failure blocks only that resident's LAST built year and names it.
+  for (const p of plans) {
+    if (!p.years.length) continue;
+    const byYear = savedByResidentYear.get(p.userId) || new Map<number, { counts: Record<string, number>; weekList: string[] }>();
+    const totals: Record<string, number> = { ...p.totalCounts };
+    const perYearWeeks: string[][] = [];
+    for (let y = 1; y <= 3; y++) {
+      const entry = byYear.get(y);
+      perYearWeeks.push(entry ? entry.weekList : []);
+    }
+    const allYearsHaveData = [1, 2, 3].every((y) => (byYear.get(y)?.weekList.length || 0) > 0);
+    const icuTotal = Object.entries(totals).filter(([rot]) => isIcuRotation(rot)).reduce((s, [, w]) => s + w, 0);
+    const nfTotal = Object.entries(totals).filter(([rot]) => isNightFloatRotation(rot)).reduce((s, [, w]) => s + w, 0);
+    const dropLastYear = (reason: string): void => {
+      const last = p.years[p.years.length - 1];
+      if (!last) return;
+      for (const [rot, n] of Object.entries(last.counts)) p.totalCounts[rot] = (p.totalCounts[rot] || 0) - n;
+      const byYearMap = savedByResidentYear.get(p.userId);
+      if (byYearMap) byYearMap.delete(last.academicYear);
+      p.years.pop();
+      notices.push({ kind: 'hard-rule', residentName: p.name, year: last.academicYear, message: `${p.name}: ${reason} Year ${last.academicYear} was not drafted.` });
+    };
+    if (icuTotal > 24) dropLastYear(`Critical care is ${icuTotal} weeks across the 3 years — at most 6 months (24 weeks) is allowed.`);
+    else if (nfTotal > 16) dropLastYear(`Night float is ${nfTotal} weeks across the 3 years — at most 4 months (16 weeks) in total.`);
+    else if (allYearsHaveData) {
+      const cum = validatePlanAgainstHardRules(totals, 3, perYearWeeks);
+      if (cum.length) dropLastYear(`The 3-year picture breaks a hard rule: ${cum.join(' ')}`);
+    }
+  }
+  dedupeNotices();
+  const finalYearsBuilt = [...new Set(plans.flatMap((p) => p.years.map((y) => y.academicYear)))].sort();
+  const keptPlans = plans.filter((p) => p.years.length);
+  return { ok: true, failures: [], plans: keptPlans, notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped };
+}
+
+/** Place clinic for an ungrouped resident from a spec (dates + weeks).
+ * Returns how many weeks were placed. */
+function placeClinicBySpec(
+  rotation: string, spec: RotationFillSpec, yearStart: Date, free: Set<number>,
+  blocks: ResidentPlan['years'][number]['blocks'], counts: Record<string, number>,
+): number {
+  const windowFree = new Set<number>();
+  for (const idx of free) {
+    const monday = addDays(yearStart, idx * 7);
+    if (weekInGroupWindow(monday, spec.startDate || null, spec.endDate || null, spec.days || null)) windowFree.add(idx);
+  }
+  const { blocks: placedBlocks, placed } = placeRotationWeeks(rotation, spec.weeks || 0, 1, windowFree);
+  for (const pb of placedBlocks) {
+    for (let k = 0; k < pb.weeks; k++) free.delete(pb.startWeek + k);
+    blocks.push({
+      rotation,
+      startDate: isoDate(addDays(yearStart, pb.startWeek * 7)),
+      endDate: isoDate(addDays(yearStart, (pb.startWeek + pb.weeks) * 7 - 1)),
+      weeks: pb.weeks, source: 'clinic',
+    });
+    counts[rotation] = (counts[rotation] || 0) + pb.weeks;
+  }
+  return placed;
+}
+
+
+/** Clinic weeks already spoken for by each PGY's groups' cadences
+ * (Deepika, 2026-12-10 — clinic has NO min/max, so the range check
+ * judges the regular minimums against the weeks actually left). */
+async function clinicPerPgy(companyId: string): Promise<Record<string, number>> {
+  const groups = await loadClinicGroups(companyId);
+  const residents = await companyResidents(companyId);
+  const out: Record<string, number> = {};
+  for (const g of groups) {
+    if (g.cadenceWeeks == null) continue;
+    const count = cadenceClinicCount(g.cadenceWeeks);
+    for (const id of g.memberIds) {
+      const r = residents.find((x: any) => String(x.id) === String(id));
+      if (!r) continue;
+      const p = pgyOfJobRole(r.jobRoleName)!;
+      out[p] = Math.max(out[p] || 0, count);
+    }
+  }
+  return out;
+}
+
+async function loadStoredNotices(companyId: string, academicYear?: number): Promise<{ academicYear: number; items: NoticeItem[] }[]> {
+  const { rows } = await query(
+    `SELECT academic_year AS "academicYear", items_json AS items
+     FROM residency_draft_notices
+     WHERE company_id = $1 AND ($2::int = 0 OR academic_year = $2)
+     ORDER BY academic_year`,
+    [companyId, academicYear || 0],
+  );
+  return rows.map((r: any) => ({ academicYear: Number(r.academicYear), items: Array.isArray(r.items) ? (r.items as NoticeItem[]) : [] }));
+}
+
+// GET /api/residency-rules — read rules + hard rules + shift types + residents (owner/scheduler).
+router.get('/', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const rules = await loadProgramRules(companyId);
+    const shiftTypes = await companyShiftTypeNames(companyId);
+    const residents = await companyResidents(companyId);
+    const clinicGroups = await loadClinicGroups(companyId);
+    const { rows: compRows } = await query('SELECT residency_program FROM companies WHERE id = $1', [companyId]);
+    const residencyProgram = !!(compRows.length && compRows[0].residency_program);
+    const { rows: draftYearRows } = await query(
+      'SELECT DISTINCT academic_year AS "academicYear" FROM residency_draft_blocks WHERE company_id = $1 AND status = \'draft\' ORDER BY academic_year',
+      [companyId],
+    );
+    res.json({
+      hardRules: HARD_RULES,
+      plainRules: rules.plainRules,
+      conflicts: detectPlainRuleConflicts(rules.plainRules),
+      // Min/max range violations (Deepika, 2026-12-10): notified
+      // right away in the box and block autofill for the year until
+      // fixed — they do not reject the save.
+      rangeErrors: validateMinMaxRanges(rules.weeks, await clinicPerPgy(companyId)).map((r) => r.message),
+      // Maximum-above-ACGME-maximum notifications (do not block).
+      rangeWarnings: validateMinMaxWarnings(rules.weeks).map((r) => r.message),
+      weeks: rules.weeks,
+      // Block length per rotation (1, 2 or 4 weeks per block). Clinic
+      // has NO min/max and NO block length here: clinic weeks come
+      // only from a clinic group's cadence.
+      blockLengths: rules.blockLengths || {},
+      selectedRotations: rules.selectedRotations || [],
+      overrides: rules.overrides,
+      clinicGroups,
+      residencyProgram,
+      draftYears: draftYearRows.map((r: any) => Number(r.academicYear)),
+      // The end notification stays visible with the draft until the
+      // draft is approved or discarded (Deepika, 2026-12-10).
+      notices: await loadStoredNotices(companyId),
+      // Residents per year, read live from the roster (Deepika,
+      // 2026-12-10): adding or end-dating a resident moves these
+      // counts at once — autofill builds one equal schedule per
+      // resident in each year.
+      residentCounts: countResidentsByPgy(residents),
+      // Rules that need more residents than the year has, said
+      // before autofill runs (e.g. a clinic group covering residents
+      // who are no longer active).
+      groupWarnings: clinicGroupWarnings(clinicGroups, residents),
+      shiftTypes,
+      residents: residents.map((r: any) => ({ id: String(r.id), name: String(r.name), pgy: pgyOfJobRole(r.jobRoleName) })),
+      updatedAt: rules.updatedAt || null,
+    });
+  } catch (err) {
+    console.error('[residency-rules] read failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// PUT /api/residency-rules — save rules (owner/scheduler; employees
+// are rejected by requireRole).
+router.put('/', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const plainRules = String(req.body?.plainRules ?? '').slice(0, 20000);
+    const weeks = (req.body?.weeks || {}) as WeeksTable;
+    const blockLengths = (req.body?.blockLengths || {}) as Record<string, number>;
+    const selectedRotations: string[] = Array.isArray(req.body?.selectedRotations) ? req.body.selectedRotations.map(String) : [];
+    const overrides = (req.body?.overrides || []) as RuleOverride[];
+    if (typeof weeks !== 'object' || Array.isArray(weeks)) {
+      res.status(400).json({ error: 'The weeks table was not sent correctly.' });
+      return;
+    }
+    if (typeof blockLengths !== 'object' || Array.isArray(blockLengths)) {
+      res.status(400).json({ error: 'The block lengths were not sent correctly.' });
+      return;
+    }
+    // Clinic has NO min/max (Deepika, 2026-12-10): clinic weeks come
+    // only from a clinic group's cadence. An old client sending clinic
+    // weeks is told so plainly instead of silently storing them.
+    const sentClinicWeeks = req.body?.clinicWeeks;
+    if (sentClinicWeeks && typeof sentClinicWeeks === 'object') {
+      const anySet = Object.values(sentClinicWeeks).some((v: any) => {
+        const r = asRange(v as any);
+        return r.min > 0 || r.max < 52;
+      });
+      if (anySet) {
+        res.status(400).json({ error: 'Clinic has no min or max — clinic weeks come only from a clinic group\'s cadence. Set the cadence on the clinic group instead.' });
+        return;
+      }
+    }
+    const shiftTypes = await companyShiftTypeNames(companyId);
+    const known = new Set(shiftTypes.map((s) => s.toLowerCase()));
+    const errors = validateWeeksTable(weeks, shiftTypes);
+    // Rotations are picked FIRST (Deepika, 2026-12-10): every selected
+    // rotation must be a shift type of this company, and the weeks
+    // table may only hold selected rotations.
+    for (const sel of selectedRotations) {
+      if (!known.has(sel.toLowerCase())) errors.push(`"${sel}" is not a shift type in this company — it cannot be selected.`);
+    }
+    const selectedSet = new Set(selectedRotations.map((s) => s.toLowerCase()));
+    // Block lengths: 1, 2 or 4 weeks per block, only for selected rotations.
+    const keptBlockLengths: Record<string, number> = {};
+    for (const [rot, len] of Object.entries(blockLengths)) {
+      const n = Number(len);
+      if (n !== 1 && n !== 2 && n !== 4) { errors.push(`"${rot}" block length must be 1, 2 or 4 weeks.`); continue; }
+      if (!selectedSet.has(rot.toLowerCase())) { errors.push(`"${rot}" has a block length but is not selected — select it in the rotations for these rules.`); continue; }
+      keptBlockLengths[rot] = n;
+    }
+    if (!Array.isArray(overrides)) {
+      errors.push('Overrides were not sent correctly.');
+    } else {
+      const residents = await companyResidents(companyId);
+      const byId = new Map(residents.map((r: any) => [String(r.id), r]));
+      const seen = new Set<string>();
+      for (const o of overrides) {
+        const key = `${o.userId}|${o.rotation}`;
+        if (seen.has(key)) errors.push(`Two overrides for the same resident and rotation ("${o.rotation}") — keep one.`);
+        seen.add(key);
+        const resident = byId.get(String(o.userId));
+        if (!resident) {
+          errors.push(`An override names a resident who is not a PGY resident in this company.`);
+          continue;
+        }
+        if (!shiftTypes.some((s) => s.toLowerCase() === String(o.rotation || '').toLowerCase())) {
+          errors.push(`Override rotation "${o.rotation}" is not a shift type in this company.`);
+          continue;
+        }
+        errors.push(...validateOverride(o, weeks, pgyOfJobRole(resident.jobRoleName)));
+      }
+    }
+    if (errors.length) {
+      res.status(400).json({ error: errors.join(' ') });
+      return;
+    }
+    // Removing a rotation takes it out of THESE RULES only: its weeks
+    // rows and overrides are cleared from the rules box (reported
+    // back so the UI can say so) — the shift type itself and every
+    // past schedule are untouched.
+    const removedRotations: string[] = [];
+    const keptWeeks: WeeksTable = {};
+    for (const pgy of PGYS) {
+      keptWeeks[pgy] = {};
+      for (const [rot, cell] of Object.entries(weeks[pgy] || {})) {
+        if (selectedSet.has(rot.toLowerCase())) keptWeeks[pgy][rot] = asRange(cell);
+        else {
+          const r = asRange(cell);
+          if ((r.min > 0 || r.max < 52) && !removedRotations.includes(rot)) removedRotations.push(rot);
+        }
+      }
+    }
+    const keptOverrides = overrides.filter((o) => {
+      if (selectedSet.has(String(o.rotation || '').toLowerCase())) return true;
+      if (!removedRotations.includes(o.rotation)) removedRotations.push(o.rotation);
+      return false;
+    });
+    await query(
+      `INSERT INTO program_rules (company_id, plain_rules, weeks_json, block_lengths_json, selected_rotations_json, overrides_json, updated_by, updated_at)
+       VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7, now())
+       ON CONFLICT (company_id) DO UPDATE
+       SET plain_rules = EXCLUDED.plain_rules, weeks_json = EXCLUDED.weeks_json,
+           block_lengths_json = EXCLUDED.block_lengths_json,
+           selected_rotations_json = EXCLUDED.selected_rotations_json,
+           overrides_json = EXCLUDED.overrides_json, updated_by = EXCLUDED.updated_by,
+           updated_at = now()`,
+      [companyId, plainRules, JSON.stringify(keptWeeks), JSON.stringify(keptBlockLengths), JSON.stringify(selectedRotations), JSON.stringify(keptOverrides), req.session.userId],
+    );
+    // Conflicting plain-words rules do NOT become active: they are saved
+    // flagged as conflicting and autofill ignores them (autofill reads
+    // only the validated weeks table). The save still succeeds so the
+    // director can see and fix the flag — only weeks-table errors reject.
+    // Range violations are flagged the same way.
+    const conflicts = detectPlainRuleConflicts(plainRules);
+    const rangeErrors = validateMinMaxRanges(keptWeeks, await clinicPerPgy(companyId)).map((r) => r.message);
+    const rangeWarnings = validateMinMaxWarnings(keptWeeks).map((r) => r.message);
+    res.json({ ok: true, conflicts, removedRotations, rangeErrors, rangeWarnings });
+  } catch (err) {
+    console.error('[residency-rules] save failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// POST /api/residency-rules/check-conflicts — live check while typing
+// (owner/scheduler). Same detector the save path runs server-side.
+router.post('/check-conflicts', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const plainRules = String(req.body?.plainRules ?? '').slice(0, 20000);
+    const weeks = (req.body?.weeks || {}) as WeeksTable;
+    const blockLengths = (req.body?.blockLengths || {}) as Record<string, number>;
+    const selectedRotations: string[] = Array.isArray(req.body?.selectedRotations) ? req.body.selectedRotations.map(String) : [];
+    const shiftTypes = await companyShiftTypeNames(companyId);
+    const residents = await companyResidents(companyId);
+    const clinicGroups = await loadClinicGroups(companyId);
+    const selectedSet = new Set(selectedRotations.map((s) => s.toLowerCase()));
+    const weeksErrors = [...validateWeeksTable(weeks, shiftTypes)];
+    for (const [rot, len] of Object.entries(blockLengths)) {
+      const n = Number(len);
+      if (n !== 1 && n !== 2 && n !== 4) weeksErrors.push(`"${rot}" block length must be 1, 2 or 4 weeks.`);
+      else if (!selectedSet.has(rot.toLowerCase())) weeksErrors.push(`"${rot}" has a block length but is not selected — select it in the rotations for these rules.`);
+    }
+    for (const pgy of PGYS) {
+      for (const [rot, cell] of Object.entries(weeks[pgy] || {})) {
+        const r = asRange(cell);
+        if ((r.min > 0 || r.max < 52) && !selectedSet.has(rot.toLowerCase())) {
+          weeksErrors.push(`"${rot}" has weeks set for ${pgy} but is not selected — select it in the rotations for these rules.`);
+        }
+      }
+    }
+    res.json({
+      conflicts: detectPlainRuleConflicts(plainRules),
+      weeksErrors,
+      rangeErrors: validateMinMaxRanges(weeks, await clinicPerPgy(companyId)).map((r) => r.message),
+      rangeWarnings: validateMinMaxWarnings(weeks).map((r) => r.message),
+      groupWarnings: clinicGroupWarnings(clinicGroups, residents),
+      residentCounts: countResidentsByPgy(residents),
+    });
+  } catch (err) {
+    console.error('[residency-rules] check-conflicts failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+function parseAutofillBody(req: Request): { ok: boolean; error?: string; opts?: {
+  startDate: string; endDate: string; mode: 'rotations' | 'blocks';
+  years: number[]; rotations: string[]; rotationSpecs: RotationFillSpec[];
+} } {
+  const startDate = String(req.body?.startDate || '');
+  const endDate = String(req.body?.endDate || '');
+  const mode = req.body?.mode === 'rotations' ? 'rotations' : 'blocks';
+  const years = Array.isArray(req.body?.years)
+    ? req.body.years.map((y: any) => Number(y)).filter((y: number) => Number.isInteger(y))
+    : [Number(req.body?.academicYear || 1)];
+  const rotations = Array.isArray(req.body?.rotations) ? req.body.rotations.map((r: any) => String(r)) : [];
+  const rotationSpecs: RotationFillSpec[] = [];
+  if (Array.isArray(req.body?.rotationSpecs)) {
+    for (const s of req.body.rotationSpecs) {
+      if (!s || typeof s.rotation !== 'string' || !s.rotation.trim()) return { ok: false, error: 'A rotation to fill needs a rotation name.' };
+      const spec: RotationFillSpec = { rotation: String(s.rotation) };
+      if (Array.isArray(s.residentIds)) spec.residentIds = s.residentIds.map((x: any) => String(x));
+      if (typeof s.pgy === 'string' && PGYS.includes(s.pgy)) spec.pgy = s.pgy;
+      if (typeof s.startDate === 'string' && s.startDate) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(s.startDate)) return { ok: false, error: `Rotation "${spec.rotation}": the start date must be a date like 2026-07-01.` };
+        spec.startDate = s.startDate;
+      }
+      if (typeof s.endDate === 'string' && s.endDate) {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(s.endDate)) return { ok: false, error: `Rotation "${spec.rotation}": the end date must be a date like 2027-06-30.` };
+        spec.endDate = s.endDate;
+      }
+      if (spec.startDate && spec.endDate && spec.endDate < spec.startDate) return { ok: false, error: `Rotation "${spec.rotation}": the end date is before its start date.` };
+      if (Array.isArray(s.days)) {
+        if (s.days.some((d: any) => !Number.isInteger(d) || d < 0 || d > 6)) return { ok: false, error: `Rotation "${spec.rotation}": days must be days of the week (Sunday to Saturday).` };
+        spec.days = s.days;
+      }
+      if (s.weeks !== undefined && s.weeks !== null) {
+        const w = Number(s.weeks);
+        if (!Number.isInteger(w) || w < 1 || w > 52) return { ok: false, error: `Rotation "${spec.rotation}": weeks must be a whole number from 1 to 52.` };
+        spec.weeks = w;
+      }
+      rotationSpecs.push(spec);
+    }
+  }
+  return { ok: true, opts: { startDate, endDate, mode, years, rotations, rotationSpecs } };
+}
+
+function previewResponse(result: Awaited<ReturnType<typeof buildPreview>>) {
+  return {
+    ok: true,
+    academicYears: result.yearsBuilt,
+    yearsBuilt: result.yearsBuilt,
+    yearsSkipped: result.yearsSkipped,
+    residentsBuilt: result.plans.length,
+    residentCounts: result.residentCounts,
+    notices: result.notices,
+    // Maximum-above-ACGME-maximum notifications ride along with the
+    // preview (they do not block the run).
+    warnings: result.warnings,
+    residents: result.plans.map((p) => ({
+      userId: p.userId, name: p.name, startPgy: p.startPgy,
+      clinicGroup: p.clinicGroup,
+      totalCounts: p.totalCounts,
+      years: p.years.map((y) => ({
+        academicYear: y.academicYear, pgy: y.pgy, startDate: y.startDate,
+        counts: y.counts, blocks: y.blocks, clinicWeeks: y.clinicWeeks, overridesApplied: y.overridesApplied,
+        fill: y.fill,
+      })),
+    })),
+  };
+}
+
+// POST /api/residency-rules/autofill/preview — draft preview, writes nothing.
+// Body: startDate + endDate FIRST (the range the fill covers), mode
+// ('rotations' | 'blocks'), years [1,2,3] or all three at once,
+// rotations (ticked, rotations mode) + rotationSpecs.
+router.post('/autofill/preview', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const parsed = parseAutofillBody(req);
+    if (!parsed.ok || !parsed.opts) { res.status(400).json({ error: parsed.error || 'The autofill request was not sent correctly.' }); return; }
+    const result = await buildPreview(companyId, parsed.opts);
+    if (!result.ok) {
+      res.status(400).json({ ok: false, failures: result.failures, notices: result.notices, warnings: result.warnings, yearsSkipped: result.yearsSkipped });
+      return;
+    }
+    // Conflicting plain-words rules are flagged inactive and ignored by
+    // autofill — the preview runs on the validated weeks table only.
+    const savedRules = await loadProgramRules(companyId);
+    res.json({ ...previewResponse(result), ignoredConflicts: detectPlainRuleConflicts(savedRules.plainRules) });
+  } catch (err) {
+    console.error('[residency-rules] autofill preview failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// POST /api/residency-rules/autofill/apply — write DRAFT blocks; never publishes.
+// Rebuilding one year deletes and rewrites only that year's drafts of the
+// same kind — the other years' drafts, and the other option's drafts in
+// the same year (locked weeks), are untouched. The end notification is
+// saved with the draft and stays visible until the draft is approved
+// or discarded.
+router.post('/autofill/apply', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const parsed = parseAutofillBody(req);
+    if (!parsed.ok || !parsed.opts) { res.status(400).json({ error: parsed.error || 'The autofill request was not sent correctly.' }); return; }
+    const result = await buildPreview(companyId, parsed.opts);
+    if (!result.ok) {
+      res.status(400).json({ ok: false, failures: result.failures, notices: result.notices, warnings: result.warnings, yearsSkipped: result.yearsSkipped });
+      return;
+    }
+    const mode = parsed.opts.mode;
+    await withTransaction(async (tx) => {
+      for (const year of result.yearsBuilt) {
+        if (mode === 'rotations') {
+          await tx.query(
+            `DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2 AND source IN ('rotation','clinic')`,
+            [companyId, year],
+          );
+        } else {
+          await tx.query(
+            `DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2 AND source = 'block'`,
+            [companyId, year],
+          );
+        }
+        await tx.query(`DELETE FROM residency_draft_notices WHERE company_id = $1 AND academic_year = $2`, [companyId, year]);
+      }
+      for (const p of result.plans) {
+        for (const y of p.years) {
+          for (const b of y.blocks) {
+            await tx.query(
+              `INSERT INTO residency_draft_blocks
+               (company_id, user_id, rotation_name, pgy, start_date, end_date, weeks, academic_year, source, status)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'draft')`,
+              [companyId, p.userId, b.rotation, y.pgy, b.startDate, b.endDate, b.weeks, y.academicYear, b.source],
+            );
+          }
+        }
+      }
+      for (const year of result.yearsBuilt) {
+        const items = result.notices.filter((n) => n.year === year);
+        await tx.query(
+          `INSERT INTO residency_draft_notices (company_id, academic_year, items_json)
+           VALUES ($1, $2, $3::jsonb)
+           ON CONFLICT (company_id, academic_year) DO UPDATE SET items_json = EXCLUDED.items_json, created_at = now()`,
+          [companyId, year, JSON.stringify(items)],
+        );
+      }
+    });
+    const blockCount = result.plans.reduce((s, p) => s + p.years.reduce((a, y) => a + y.blocks.length, 0), 0);
+    res.json({ ok: true, residents: result.plans.length, blocks: blockCount, academicYears: result.yearsBuilt, yearsBuilt: result.yearsBuilt, yearsSkipped: result.yearsSkipped, notices: result.notices, warnings: result.warnings, residentCounts: result.residentCounts });
+  } catch (err) {
+    console.error('[residency-rules] autofill apply failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// GET /api/residency-rules/autofill/notices — the saved end notifications
+// (what was NOT possible), per year. ?academicYear= filters to one year.
+router.get('/autofill/notices', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const academicYear = Number(req.query?.academicYear || 0);
+    res.json({ notices: await loadStoredNotices(companyId, academicYear || undefined) });
+  } catch (err) {
+    console.error('[residency-rules] notices failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// GET /api/residency-rules/clinic-groups — list clinic groups with members (owner/scheduler).
+router.get('/clinic-groups', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    res.json({ clinicGroups: await loadClinicGroups(companyId) });
+  } catch (err) {
+    console.error('[residency-rules] clinic groups failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// POST /api/residency-rules/clinic-groups — create a whole group in one
+// go: pick the group name and several residents at once, with the
+// group's cadence (every Nth week), dates (from-to) and days of the week.
+// The AI Task/Email door creates groups through the same shared
+// createClinicGroup() via the plan executor — one owner, one rule.
+router.post('/clinic-groups', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const name = String(req.body?.name || '');
+    const memberIds = Array.isArray(req.body?.memberIds) ? req.body.memberIds.map(String) : [];
+    const cadenceWeeks = req.body?.cadenceWeeks === undefined || req.body?.cadenceWeeks === null ? null : Number(req.body.cadenceWeeks);
+    const startDate = typeof req.body?.startDate === 'string' && req.body.startDate ? req.body.startDate : null;
+    const endDate = typeof req.body?.endDate === 'string' && req.body.endDate ? req.body.endDate : null;
+    const days = Array.isArray(req.body?.days) ? req.body.days.map((d: any) => Number(d)) : null;
+    const cadenceError = validateCadence(cadenceWeeks);
+    if (cadenceError) { res.status(400).json({ error: cadenceError }); return; }
+    const datesDaysError = validateGroupDatesDays({ startDate, endDate, days });
+    if (datesDaysError) { res.status(400).json({ error: datesDaysError }); return; }
+    try {
+      const group = await createClinicGroup(companyId, name, memberIds, req.session.userId || null, cadenceWeeks, { startDate, endDate, days });
+      res.json({ ok: true, clinicGroup: group });
+    } catch (e: any) {
+      res.status(400).json({ error: e?.message || 'Could not create the clinic group.' });
+    }
+  } catch (err) {
+    console.error('[residency-rules] create clinic group failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// DELETE /api/residency-rules/clinic-groups/:id — remove a group.
+router.delete('/clinic-groups/:id', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const { rowCount } = await query(
+      'DELETE FROM clinic_groups WHERE company_id = $1 AND id = $2',
+      [companyId, req.params.id],
+    );
+    if (!rowCount) { res.status(404).json({ error: 'That clinic group was not found.' }); return; }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[residency-rules] delete clinic group failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// PUT /api/residency-rules/clinic-groups/:id — replace a group's
+// members in one save: ticking adds, unticking removes. Cadence,
+// dates and days can be changed in the same save.
+router.put('/clinic-groups/:id', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    // No member list given (only cadence/dates/days changing): keep
+    // the members the group already has (null = keep, in the util).
+    const memberIds = Array.isArray(req.body?.memberIds) ? req.body.memberIds.map(String) : null;
+    const hasCadence = req.body?.cadenceWeeks !== undefined;
+    const cadenceWeeks = hasCadence ? (req.body.cadenceWeeks === null ? null : Number(req.body.cadenceWeeks)) : undefined;
+    const opts: { startDate?: string | null; endDate?: string | null; days?: number[] | null } = {};
+    if (req.body?.startDate !== undefined) opts.startDate = typeof req.body.startDate === 'string' && req.body.startDate ? req.body.startDate : null;
+    if (req.body?.endDate !== undefined) opts.endDate = typeof req.body.endDate === 'string' && req.body.endDate ? req.body.endDate : null;
+    if (req.body?.days !== undefined) opts.days = Array.isArray(req.body.days) ? req.body.days.map((d: any) => Number(d)) : null;
+    try {
+      const group = await updateClinicGroupMembers(companyId, req.params.id, memberIds, cadenceWeeks, Object.keys(opts).length ? opts : undefined);
+      res.json({ ok: true, clinicGroup: group });
+    } catch (e: any) {
+      res.status(400).json({ error: e?.message || 'Could not save the clinic group.' });
+    }
+  } catch (err) {
+    console.error('[residency-rules] update clinic group failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// GET /api/residency-rules/drafts — list draft blocks (owner/scheduler). ?academicYear= filters to one year.
+router.get('/drafts', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const academicYear = Number(req.query?.academicYear || 0);
+    const { rows } = await query(
+      `SELECT b.id, b.user_id AS "userId",
+              TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS "residentName",
+              b.rotation_name AS "rotation", b.pgy, b.start_date::text AS "startDate",
+              b.end_date::text AS "endDate", b.weeks, b.academic_year AS "academicYear", b.source, b.status
+       FROM residency_draft_blocks b JOIN users u ON u.id = b.user_id
+       WHERE b.company_id = $1 AND b.status = 'draft'
+         AND ($2::int = 0 OR b.academic_year = $2)
+       ORDER BY b.academic_year, "residentName", b.start_date`,
+      [companyId, academicYear],
+    );
+    res.json({ drafts: rows });
+  } catch (err) {
+    console.error('[residency-rules] drafts failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// DELETE /api/residency-rules/drafts — clear draft blocks. ?academicYear= clears one year only.
+// Clearing a year's drafts clears its end notification too (the notice
+// stays visible with the draft until approved or discarded).
+router.delete('/drafts', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const academicYear = Number(req.query?.academicYear || 0);
+    if (academicYear) {
+      await query(`DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2`, [companyId, academicYear]);
+      await query(`DELETE FROM residency_draft_notices WHERE company_id = $1 AND academic_year = $2`, [companyId, academicYear]);
+    } else {
+      await query(`DELETE FROM residency_draft_blocks WHERE company_id = $1`, [companyId]);
+      await query(`DELETE FROM residency_draft_notices WHERE company_id = $1`, [companyId]);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[residency-rules] clear drafts failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+export { loadProgramRules, programRulesSummary };
+export default router;

@@ -12540,6 +12540,19 @@ async function runTaskPlan(companyId: string, task: string, history: Array<{ q: 
   const scheduleCtx = await buildScheduleContext(query, companyId, today,
     [task, ...history.map((h) => `${h.q}\n${h.a}`)].join('\n'));
   const { getShiftTypeRules } = await import('../util/planExecutor.js');
+  // Residency program rules (Deepika, 2026-12-10 — same-brain): the
+  // Task planner, the Email AI door and Ask all run through
+  // runTaskPlan, so the program director's saved rules ride along
+  // with every plan. Read-only here — the rules box owns the writes.
+  let residencyRulesSummary: string | null = null;
+  try {
+    const { loadProgramRules, loadClinicGroups, programRulesSummary } = await import('../util/residencyRules.js');
+    residencyRulesSummary = programRulesSummary(
+      await loadProgramRules(companyId), await loadClinicGroups(companyId),
+    );
+  } catch (e) {
+    console.error('[schedule] residency rules load failed (non-fatal):', (e as any)?.message || e);
+  }
   // The company's learned examples ride along, exactly as on the
   // email path (Deepika, 2026-11-11 — same brain): past unclear
   // wording that was later resolved, so the same wording is
@@ -12566,6 +12579,7 @@ async function runTaskPlan(companyId: string, task: string, history: Array<{ q: 
     history,
     ...sessionCtx,
     examples: examples.length ? examples : undefined,
+    residencyRules: residencyRulesSummary || undefined,
   };
   let plan: any;
   try {

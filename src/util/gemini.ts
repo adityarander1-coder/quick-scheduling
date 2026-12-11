@@ -164,6 +164,7 @@ interface PlanChange {
           'add_team_member' | 'update_team_member' |
           'add_shift_type' | 'rename_shift_type' |
           'add_rotation' |
+          'create_clinic_group' |
           'change_member_role_in_department' |
           'set_staffing_target' |
           'bulk_publish' | 'bulk_unpublish' |
@@ -187,6 +188,10 @@ interface PlanChange {
   email?: string;           // for add_team_member
   newShiftType?: string;    // for rename_shift_type
   targetCount?: number;     // for set_staffing_target
+  groupName?: string;       // for create_clinic_group — clinic group name
+  members?: string[];       // for create_clinic_group — member full names, at least 2
+  cadenceWeeks?: number;    // for create_clinic_group — every Nth week the group is in clinic (e.g. 5 = every 5th week)
+  startDate?: string;       // for create_clinic_group — first date of the group's rotation (YYYY-MM-DD)
   // Open-slot close fields (close_open_slots, Deepika 2026-11-19):
   // exactly one of closeCount / keepCount / closeAll / keepTotal
   // says HOW MUCH to close. keepTotal (Deepika, 2026-11-21 —
@@ -345,7 +350,7 @@ Respond with JSON only, no other text:
   "emailType": "change_request|schedule_question|settings_change|bulk_action|other",
   "changes": [
     {
-      "action": "assign|assign_recurring|unassign|move|swap|add_job_role|rename_job_role|add_department|rename_department|add_team_member|update_team_member|add_shift_type|rename_shift_type|add_rotation|change_member_role_in_department|set_staffing_target|bulk_publish|bulk_unpublish|close_open_slots|add_open_slots|draft_schedule|add_session|update_session|cancel_session",
+      "action": "assign|assign_recurring|unassign|move|swap|add_job_role|rename_job_role|add_department|rename_department|add_team_member|update_team_member|add_shift_type|rename_shift_type|add_rotation|create_clinic_group|change_member_role_in_department|set_staffing_target|bulk_publish|bulk_unpublish|close_open_slots|add_open_slots|draft_schedule|add_session|update_session|cancel_session",
       "person": "Full Name (for assign/unassign/update_team_member/change_member_role_in_department)",
       "fromPerson": "Full Name (for move/swap)",
       "toPerson": "Full Name (for move/swap)",
@@ -376,12 +381,16 @@ Respond with JSON only, no other text:
       "clearDeleteManualDraft": "true to delete hand-placed draft shifts, not rebuilt (for draft_schedule)",
       "clearDeleteRotationPublished": "true to delete rotation published shifts, rebuilt from the rotation (for draft_schedule)",
       "clearDeleteRotationDraft": "true to delete rotation draft shifts, rebuilt from the rotation (for draft_schedule)",
-      "weekdays": "Array of weekday numbers 0=Sun..6=Sat (for add_rotation, e.g. [1,3,5] = Mon/Wed/Fri)",
+      "weekdays": "Array of weekday numbers 0=Sun..6=Sat (for add_rotation weekly pattern; also for create_clinic_group days of the week, e.g. [1,3,5] = Mon/Wed/Fri)",
       "cycleWeeks": "Number, every N weeks (for add_rotation, 1 = every week, 2 = every other week)",
       "days": "Array of cycle-day numbers, 1-based (for add_rotation, e.g. [1,2,3,4,5,6,7] for 7 on / 7 off)",
       "cycleDays": "Number, cycle length in days 1-84 (for add_rotation with days)",
       "endDate": "YYYY-MM-DD, last day of the rotation (for add_rotation, optional)",
       "rotationName": "Rotation name (for add_rotation, optional)",
+      "groupName": "Clinic group name (for create_clinic_group)",
+      "members": "Array of member full names, at least 2 (for create_clinic_group, e.g. [\"Priya Shah\", \"Alex Kim\", \"Jordan Lee\"])",
+      "cadenceWeeks": "Number, every Nth week the clinic group is in clinic (for create_clinic_group, e.g. 5 = every 5th week)",
+      "startDate": "YYYY-MM-DD, first date of the group's rotation (for create_clinic_group)",
       "dashboard": "Dashboard name (for session actions)",
       "title": "Session title (for add_session; the NEW title for update_session)",
       "sessionTitle": "The session's current title (for update_session/cancel_session)",
@@ -432,6 +441,7 @@ Rules:
   - "rename_shift_type": needs shiftType + newShiftType.
   - "set_staffing_target": needs shiftType + targetCount. Example: "Set staffing of 2 for Cardiology" → shiftType "Cardiology", targetCount 2.
   - "add_rotation": a per-person rotation — one person, one shift type, one repeating pattern, a start date. Needs person + shiftType + startDate + a pattern: weekdays + cycleWeeks (1 = every week, 2 = every other week), OR days + cycleDays. Weekdays are numbers 0=Sun..6=Sat. Example: "Give Gaj a Night Hospitalist rotation, Monday Wednesday Friday every week starting Dec 1" → person "Gaj Cha", shiftType "Night Hospitalist", startDate "2026-12-01", weekdays [1,3,5], cycleWeeks 1. "7 on / 7 off starting Dec 1" → days [1,2,3,4,5,6,7], cycleDays 14. If the pattern (which days) or the start date is missing, do NOT emit the change — set needsClarification to ask for it, and confidence to "low". Group rotations and pairing are NOT supported — never plan them. Optional: endDate (the rotation's last day) and rotationName.
+  - "create_clinic_group": a clinic group — a named set of residents who do clinic together on the same weeks (Deepika, 2026-12-10). This is NOT a rotation group and NOT pairing: clinic groups ARE supported, one whole group in one action. Needs groupName + members (full names, at least 2 — copy each name EXACTLY as listed in the team members above). If the request names the group, use that name for groupName; if it does not name one, use the members' first names joined with ", " (e.g. "Priya, Alex and Jordan"). Example: "Put Priya, Alex and Jordan in a clinic group" → groupName "Priya, Alex and Jordan", members ["Priya Shah", "Alex Kim", "Jordan Lee"]. "Put Priya and Alex in the Tuesday clinic group" → groupName "Tuesday clinic group", members ["Priya Shah", "Alex Kim"]. Cadence, dates and days ride on the same action when the request gives them: "in clinic every 5th week" → cadenceWeeks 5; "from July 1 to December 31" → startDate "2026-07-01", endDate "2026-12-31"; "on Mondays, Wednesdays and Fridays" → weekdays [1,3,5]. Clinic weeks come only from the group's cadence — never from a min/max range. If fewer than 2 members are named, or a name matches no listed team member exactly, do NOT emit the change — set needsClarification to ask for the missing names, and confidence to "low".
   - NEVER delete a job role: there is no delete action for job roles — the AI can add a job role but can NEVER delete one. If the request asks to delete a job role, do NOT emit any change — set needsClarification to "I can't delete job roles — the AI can add a job role but never delete one. An admin can delete it in Settings → Job roles." and confidence to "low".
   Match department/shift type names against the lists above; if none matches, ask in needsClarification. If critical info is missing, set needsClarification.
 - For "bulk_action": fill in "changes" with bulk actions. Supported: "bulk_publish" needs fromDate + toDate (publishes all draft shifts in range); "bulk_unpublish" needs fromDate + toDate (moves to draft). Optional: shiftType to limit to a specific shift type. Resolve relative dates against today. OPEN-ONLY (Deepika, 2026-11-22): when the request names only the OPEN slots ("unpublish open ... slots", "open slots to be unpublished", "only the open slots"), set openOnly: true on the bulk_unpublish change — the executor then leaves every assigned shift published and moves only the open slots to draft — and keep the word "open" in the plan title, so the approver sees the scope before tapping. Without openOnly, bulk_unpublish moves assigned shifts AND open slots together.

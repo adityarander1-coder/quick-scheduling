@@ -170,6 +170,12 @@ export function changeProblems(change: any): string[] {
       if (!hasWeekdays && !hasDays) problems.push('no pattern days given');
       break;
     }
+    case 'create_clinic_group': {
+      if (missing(change.groupName)) problems.push('no clinic group name given');
+      const members = Array.isArray(change.members) ? change.members.filter((m: any) => String(m || '').trim()) : [];
+      if (members.length < 2) problems.push('a clinic group needs at least 2 residents named');
+      break;
+    }
     case 'rename_shift_type':
       if (missing(change.shiftType)) problems.push('no shift type name given');
       if (missing(change.newShiftType)) problems.push('no new shift type name given');
@@ -1401,6 +1407,7 @@ export function renderChangeList(plan: any): string {
       : c.action === 'swap' ? `Swap: ${c.fromPerson}'s ${c.shiftType || 'shift'} on ${c.fromDate || c.date} ↔ ${c.toPerson}'s shift on ${c.toDate || c.date}`
       : c.action === 'move' ? `Move ${c.fromPerson}'s ${c.shiftType || 'shift'} on ${c.date} to ${c.toPerson}`
       : c.action === 'add_rotation' ? `Create rotation for ${c.person} — ${c.shiftType}, ${rotPattern(c)} from ${c.startDate || 'no start date'}`
+      : c.action === 'create_clinic_group' ? `Create clinic group "${c.groupName}" with ${(Array.isArray(c.members) ? c.members : []).join(', ')} — they will do clinic together on the same weeks${typeof c.cadenceWeeks === 'number' ? `, every ${c.cadenceWeeks}th week` : ''}${c.startDate || c.endDate ? `, ${c.startDate || '…'} to ${c.endDate || '…'}` : ''}${Array.isArray(c.weekdays) && c.weekdays.length ? `, on ${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].filter((_, i) => (c.weekdays as number[]).includes(i)).join(', ')}` : ''}`
       : c.action === 'add_shift_type' ? `Add shift "${c.shiftType}" to ${c.department}`
       : c.action === 'set_staffing_target' ? `Set ${c.shiftType} staffing to ${c.targetCount}`
       : c.action === 'add_open_slots' ? (typeof c.targetTotal === 'number'

@@ -17,6 +17,7 @@ interface PlanChange {
           'add_team_member' | 'update_team_member' |
           'add_shift_type' | 'rename_shift_type' |
           'add_rotation' |
+          'create_clinic_group' |
           'change_member_role_in_department' |
           'set_staffing_target' |
           'bulk_publish' | 'bulk_unpublish' |
@@ -86,6 +87,15 @@ interface PlanChange {
   cycleDays?: number; // cycle length in days, 1-84 (with days; default 7)
   endDate?: string; // optional last day of the rotation (Rule 7)
   rotationName?: string; // optional name; default "Person — ShiftType"
+  // Clinic group fields (create_clinic_group, Deepika 2026-12-10):
+  // a named group of residents who do clinic together. members are
+  // full names exactly as written; the executor resolves each one
+  // exactly (plan gate) and creates the whole group in one action
+  // through the shared createClinicGroup() — the same function the
+  // rules-box endpoint uses, so both doors share one rule.
+  groupName?: string; // clinic group name
+  members?: string[]; // member full names (at least 2)
+  cadenceWeeks?: number; // clinic group cadence — every Nth week the group is in clinic
   // Calendar session fields (add_session / update_session / cancel_session)
   dashboard?: string;
   title?: string;
@@ -2217,6 +2227,42 @@ export async function executePlan(
         results.push({
           action: 'add_rotation', success: true,
           message: `Created rotation "${rotName}" — ${patternText} from ${change.startDate}${endDate ? ` until ${endDate}` : ''}`,
+        });
+      } else if (change.action === 'create_clinic_group' && change.groupName && Array.isArray(change.members)) {
+        // Clinic group (Deepika, 2026-12-10): a named group of residents
+        // who do clinic together. Whole group in one action — every
+        // member resolves exactly first (a bare last name or an unknown
+        // name fails the change with that name in the reason, never a
+        // half-built group), then the shared createClinicGroup() writes
+        // the group + all members, the same function the rules box
+        // uses. Autofill then schedules clinic by group, so these
+        // members share the same clinic weeks.
+        const memberNames = change.members.map((m: any) => String(m || '').trim()).filter(Boolean);
+        if (memberNames.length < 2) throw new Error('A clinic group needs at least 2 residents — name at least two people.');
+        const memberIds: string[] = [];
+        for (const name of memberNames) {
+          const member = await findMember(companyId, name);
+          if (!member) throw new Error(noExactMatch(name));
+          memberIds.push(member.id);
+        }
+        const { createClinicGroup } = await import('./residencyRules.js');
+        // Cadence, dates and days ride on the same action when the
+        // request gave them (Deepika, 2026-12-10): "every 5th week"
+        // → cadenceWeeks 5; "Mondays, Wednesdays and Fridays" →
+        // weekdays [1,3,5]; dates from startDate/endDate.
+        const cadenceWeeks = change.cadenceWeeks === undefined || change.cadenceWeeks === null ? null : Number(change.cadenceWeeks);
+        const group = await createClinicGroup(companyId, change.groupName, memberIds, createdBy || null, cadenceWeeks, {
+          startDate: change.startDate || null,
+          endDate: change.endDate || null,
+          days: Array.isArray(change.weekdays) ? change.weekdays : null,
+        });
+        const extras: string[] = [];
+        if (group.cadenceWeeks != null) extras.push(`every ${group.cadenceWeeks}th week`);
+        if (group.startDate || group.endDate) extras.push(`${group.startDate || '…'} to ${group.endDate || '…'}`);
+        if (group.days && group.days.length) extras.push(`on ${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].filter((_, i) => group.days!.includes(i)).join(', ')}`);
+        results.push({
+          action: 'create_clinic_group', success: true,
+          message: `Created clinic group "${group.name}" with ${group.memberNames.join(', ')} — they will do clinic together on the same weeks${extras.length ? ` (${extras.join('; ')})` : ''}.`,
         });
       } else if (change.action === 'set_staffing_target' && change.shiftType && change.targetCount !== undefined) {
         const st = await findShiftType(companyId, change.shiftType);
