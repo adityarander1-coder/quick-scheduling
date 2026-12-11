@@ -30849,6 +30849,11 @@ window.qsNpOfferSend = function (btn) {
     // Employees (and owner/scheduler in "My schedule" view mode) switch between the
     // shared schedule panel and the shared requests panel here.
     window.qsSetEmployeeTab = function (t) {
+      // Ask/Task bar removed for employees, for now (Deepika, 2026-12-10):
+      // an employee reaching the Ask tab (stale bookmark, scripted click)
+      // lands on My schedule instead. Owner/scheduler in My schedule view
+      // are unaffected (their role is not 'employee').
+      if (t === 'ask' && window.currentRole === 'employee') t = 'myschedule';
       document.querySelectorAll('#employee-tabs .tab-btn').forEach(function (b) {
         b.classList.toggle('active', b.getAttribute('data-etab') === t);
       });
@@ -30867,10 +30872,21 @@ window.qsNpOfferSend = function (btn) {
     // --- Ask Q-Scheduler visibility by role (2026-10-12) ---
     // Employees get questions + Email scheduler only. Owner/scheduler get the
     // full admin version (change plans, Check email now, Run report).
+    //
+    // Ask/Task bar removed for employees, for now (Deepika, 2026-12-10):
+    // cost is rising with minimal employee use. Hidden by role, not deleted,
+    // so it can be restored for employees later. This keys on the real user
+    // role (window.currentRole), NOT the view mode: qsApplyAskVisibility is
+    // also called with !admin when an owner/scheduler switches to My schedule
+    // view, and they keep the bar unchanged there.
     window.qsApplyAskVisibility = function (isEmployee) {
       var plans = $('ask-plans-card'); if (plans) plans.classList.toggle('hidden', isEmployee);
       var report = $('ask-report-wrap'); if (report) report.classList.toggle('hidden', isEmployee);
       var emailCard = $('ask-email-card'); if (emailCard) emailCard.classList.toggle('hidden', !isEmployee);
+      var isRealEmployee = window.currentRole === 'employee';
+      var askWrap = $('tb-ask-wrap'); if (askWrap) askWrap.classList.toggle('hidden', isRealEmployee);
+      var empAskBtn = document.querySelector('#employee-tabs [data-etab="ask"]');
+      if (empAskBtn) empAskBtn.classList.toggle('hidden', isRealEmployee);
     };
 
     // --- View switcher: Admin view | My schedule (2026-10-12) ---
