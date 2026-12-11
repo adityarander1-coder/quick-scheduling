@@ -44,6 +44,7 @@
       <button class="tab active" type="button" data-tab="approvals">Company approvals</button>
       <button class="tab" type="button" data-tab="accounts">Company accounts</button>
       <button class="tab" type="button" data-tab="password">Change password</button>
+      <button class="tab" type="button" data-tab="representatives">Representative accounts</button>
     </nav>
 
     <section id="panel-approvals">
@@ -68,6 +69,22 @@
         <button class="primary" type="submit">Change password</button>
       </form>
     </section>
+
+    <section id="panel-representatives" class="hidden">
+      <p class="muted">Quick Scheduling employees only. Every representative has the same powers: approve companies and deactivate/reactivate companies, branches, and institutions. Representatives cannot open customer schedules or company workspaces, and cannot add or change a customer&rsquo;s payment method.</p>
+      <form id="add-rep-form">
+        <label for="new-rep-email">Employee email</label>
+        <input id="new-rep-email" type="email" autocomplete="off" required placeholder="employee@example.com">
+        <p class="muted">Adding an employee creates their representative login without a password. Share the one-time setup link with them so they can set it. You cannot deactivate yourself or the last active representative.</p>
+        <button class="primary" type="submit">Add representative</button>
+      </form>
+      <div id="rep-setup-box" class="hidden" style="margin-top:16px;border:1px solid #d7e3e6;border-radius:14px;padding:16px;background:#f7fbfb">
+        <strong>One-time setup link</strong>
+        <div class="meta" id="rep-setup-note">Share this link with the employee. It expires in 24 hours and can be used once.</div>
+        <div style="display:flex;gap:9px;margin-top:10px;flex-wrap:wrap"><input id="rep-setup-link" type="text" readonly style="flex:1;min-width:220px"><button class="secondary" type="button" id="rep-setup-copy">Copy link</button></div>
+      </div>
+      <div id="representatives-list" style="margin-top:18px"><p class="muted">Loading…</p></div>
+    </section>
   </main>
 </div></div>
 <script>
@@ -85,11 +102,12 @@
   document.querySelectorAll('[data-tab]').forEach(function(button){
     button.addEventListener('click',function(){
       document.querySelectorAll('[data-tab]').forEach(function(b){b.classList.toggle('active',b===button);});
-      ['approvals','accounts','password'].forEach(function(name){
+      ['approvals','accounts','password','representatives'].forEach(function(name){
         document.getElementById('panel-'+name).classList.toggle('hidden',name!==button.getAttribute('data-tab'));
       });
       if(button.getAttribute('data-tab')==='approvals')loadApprovals();
       if(button.getAttribute('data-tab')==='accounts')loadAccounts();
+      if(button.getAttribute('data-tab')==='representatives')loadRepresentatives();
     });
   });
 
@@ -208,6 +226,75 @@
       if(r.ok){e.target.reset();show('Password changed. Your other representative sessions were signed out.',true);}
       else show((r.data&&r.data.error)||'Could not change the password.',false);
     }).catch(function(){button.disabled=false;show('Could not change the password.',false);});
+  });
+
+  function repStatusLabel(row){return {active:'Active',deactivated:'Deactivated',setup_pending:'Setup pending'}[row.status]||row.status;}
+  function showSetupLink(url){
+    var box=document.getElementById('rep-setup-box');
+    document.getElementById('rep-setup-link').value=url;
+    box.classList.remove('hidden');
+    box.scrollIntoView({block:'nearest'});
+  }
+  function loadRepresentatives(){
+    var box=document.getElementById('representatives-list');box.innerHTML='<p class="muted">Loading…</p>';
+    api('/api/auth/representative/accounts').then(function(r){
+      if(requireLogin(r))return;
+      if(!r.ok){box.innerHTML='<p class="muted">'+esc((r.data&&r.data.error)||'Could not load representative accounts.')+'</p>';return;}
+      var rows=r.data.representatives||[];
+      var me=document.getElementById('rep-email').textContent;
+      if(!rows.length){box.innerHTML='<p class="muted">No representative accounts found.</p>';return;}
+      box.innerHTML=rows.map(function(row){
+        var meta=[row.createdByEmail?'Added by '+row.createdByEmail:'',row.lastLoginAt?'Last login '+fmt(row.lastLoginAt):'No successful login recorded',row.deactivatedAt?'Deactivated '+fmt(row.deactivatedAt)+(row.deactivatedByEmail?' by '+row.deactivatedByEmail:''):'',row.reactivatedAt?'Reactivated '+fmt(row.reactivatedAt)+(row.reactivatedByEmail?' by '+row.reactivatedByEmail:''):''].filter(Boolean).join(' · ');
+        var badgeClass=row.status==='active'?'active-badge':row.status==='deactivated'?'deactivated-badge':'pending-badge';
+        var actions='';
+        if(row.status==='active')actions='<button class="secondary" type="button" data-rep-action="resend" data-rep-id="'+esc(row.id)+'" data-rep-email="'+esc(row.email)+'">Resend setup link</button><button class="danger" type="button" data-rep-action="deactivate" data-rep-id="'+esc(row.id)+'" data-rep-email="'+esc(row.email)+'"'+(row.email===me?' disabled title="You cannot deactivate your own account"':'')+'>Deactivate</button>';
+        else if(row.status==='setup_pending')actions='<button class="secondary" type="button" data-rep-action="resend" data-rep-id="'+esc(row.id)+'" data-rep-email="'+esc(row.email)+'">Resend setup link</button>';
+        else if(row.status==='deactivated')actions='<button class="primary" type="button" data-rep-action="reactivate" data-rep-id="'+esc(row.id)+'" data-rep-email="'+esc(row.email)+'">Reactivate</button>';
+        return '<div class="row"><div><strong>'+esc(row.email)+'</strong> <span class="badge '+badgeClass+'">'+esc(repStatusLabel(row))+'</span>'+(meta?'<div class="meta">'+esc(meta)+'</div>':'')+'</div><span class="actions">'+actions+'</span></div>';
+      }).join('');
+      box.querySelectorAll('[data-rep-action]').forEach(function(button){
+        button.addEventListener('click',function(){
+          var action=button.getAttribute('data-rep-action'),id=button.getAttribute('data-rep-id'),email=button.getAttribute('data-rep-email');
+          if(action==='resend'){
+            button.disabled=true;
+            api('/api/auth/representative/accounts/'+encodeURIComponent(id)+'/resend-setup',{method:'POST'}).then(function(r){
+              button.disabled=false;
+              if(r.ok){showSetupLink(r.data.setupUrl);show('New setup link created for '+email+'. The previous unused link no longer works.',true);}
+              else show((r.data&&r.data.error)||'Could not create a setup link.',false);
+            }).catch(function(){button.disabled=false;show('Could not create a setup link.',false);});
+            return;
+          }
+          var message=action==='deactivate'
+            ?'Deactivate '+email+'? They will be signed out immediately and cannot sign in until reactivated.'
+            :'Reactivate '+email+'? They will be able to sign in again. If they never set a password, send them a setup link after reactivating.';
+          if(!window.confirm(message))return;
+          button.disabled=true;
+          api('/api/auth/representative/accounts/'+encodeURIComponent(id)+'/'+action,{method:'POST'}).then(function(r){
+            button.disabled=false;
+            if(r.ok){show(action==='deactivate'?'Representative deactivated.':'Representative reactivated.',true);loadRepresentatives();}
+            else show((r.data&&r.data.error)||'Could not update that representative account.',false);
+          }).catch(function(){button.disabled=false;show('Could not update that representative account.',false);});
+        });
+      });
+    }).catch(function(){box.innerHTML='<p class="muted">Could not load representative accounts.</p>';});
+  }
+
+  document.getElementById('add-rep-form').addEventListener('submit',function(e){
+    e.preventDefault();
+    var input=document.getElementById('new-rep-email');
+    var button=e.target.querySelector('button[type=submit]');button.disabled=true;
+    api('/api/auth/representative/accounts',{method:'POST',body:JSON.stringify({email:input.value})}).then(function(r){
+      button.disabled=false;
+      if(r.ok){input.value='';showSetupLink(r.data.setupUrl);show('Representative added. Share the one-time setup link above.',true);loadRepresentatives();}
+      else show((r.data&&r.data.error)||'Could not add that representative.',false);
+    }).catch(function(){button.disabled=false;show('Could not add that representative.',false);});
+  });
+
+  document.getElementById('rep-setup-copy').addEventListener('click',function(){
+    var input=document.getElementById('rep-setup-link');
+    input.select();
+    if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(input.value).then(function(){show('Setup link copied.',true);});}
+    else if(document.execCommand){document.execCommand('copy');show('Setup link copied.',true);}
   });
 
   api('/api/auth/representative/me').then(function(r){

@@ -746,6 +746,270 @@ router.post(
   }
 );
 
+// GET /api/auth/representative/accounts — representative only; lists every
+// platform representative (no password hashes). Status is derived:
+// 'deactivated' | 'setup_pending' (no password yet) | 'active'.
+router.get(
+  '/representative/accounts',
+  requirePlatformRepresentative,
+  async (_req: Request, res: Response) => {
+    try {
+      const { rows } = await query(
+        `SELECT id, email, password_hash, is_active, last_login_at, created_at,
+                deactivated_at, deactivated_by_email, reactivated_at, reactivated_by_email,
+                created_by_email
+           FROM platform_representatives
+          ORDER BY created_at ASC`
+      );
+      res.json({
+        ok: true,
+        representatives: rows.map((r: any) => ({
+          id: r.id,
+          email: r.email,
+          isActive: r.is_active,
+          hasPassword: !!r.password_hash,
+          status: !r.is_active ? 'deactivated' : r.password_hash ? 'active' : 'setup_pending',
+          lastLoginAt: r.last_login_at,
+          createdAt: r.created_at,
+          deactivatedAt: r.deactivated_at,
+          deactivatedByEmail: r.deactivated_by_email,
+          reactivatedAt: r.reactivated_at,
+          reactivatedByEmail: r.reactivated_by_email,
+          createdByEmail: r.created_by_email,
+        })),
+      });
+    } catch (err) {
+      console.error('[auth] list representative accounts failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+// POST /api/auth/representative/accounts — representative only; adds another
+// representative employee by email and returns a one-time setup link for
+// them. Same powers for every representative in v1. The setup URL is
+// returned only to an authenticated representative (who can already manage
+// these accounts); it is never logged.
+router.post(
+  '/representative/accounts',
+  requirePlatformRepresentative,
+  loginLimiter,
+  async (req: Request, res: Response) => {
+    try {
+      const actor = representativeActor(req);
+      const email = String(req.body?.email || '').trim();
+      if (!EMAIL_RE.test(email)) {
+        res.status(400).json({ error: 'Enter a valid email address.' });
+        return;
+      }
+      const existing = await findRepresentativeByEmail(email);
+      if (existing) {
+        res.status(409).json({ error: 'A representative account already exists for that email.' });
+        return;
+      }
+      const { rows } = await query(
+        `INSERT INTO platform_representatives (email, created_by_representative_id, created_by_email)
+         VALUES ($1, $2, $3)
+         RETURNING id, email, is_active, last_login_at, created_at`,
+        [email, actor.id, actor.email]
+      );
+      const created = rows[0];
+      const { token, expiresAt } = await createRepresentativeSetupToken(created.id, 'setup');
+      const base = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+      res.status(201).json({
+        ok: true,
+        representative: {
+          id: created.id,
+          email: created.email,
+          isActive: created.is_active,
+          hasPassword: false,
+          status: 'setup_pending',
+          lastLoginAt: created.last_login_at,
+          createdAt: created.created_at,
+          createdByEmail: actor.email,
+        },
+        setupUrl: `${base}/representative-setup.html?token=${token}`,
+        expiresAt: expiresAt.toISOString(),
+      });
+    } catch (err) {
+      console.error('[auth] create representative account failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+// POST /api/auth/representative/accounts/:id/resend-setup — representative
+// only; generates a fresh one-time setup/reset link, superseding unused
+// earlier links for that representative.
+router.post(
+  '/representative/accounts/:id/resend-setup',
+  requirePlatformRepresentative,
+  loginLimiter,
+  async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+        res.status(404).json({ error: 'Representative account not found.' });
+        return;
+      }
+      const { rows } = await query(
+        'SELECT id, email, password_hash, is_active FROM platform_representatives WHERE id = $1',
+        [id]
+      );
+      if (!rows.length) {
+        res.status(404).json({ error: 'Representative account not found.' });
+        return;
+      }
+      const target = rows[0];
+      if (!target.is_active) {
+        res.status(400).json({ error: 'Deactivated representative accounts cannot receive a setup link. Reactivate the account first.' });
+        return;
+      }
+      const purpose = target.password_hash ? 'reset' : 'setup';
+      const { token, expiresAt } = await createRepresentativeSetupToken(target.id, purpose);
+      const base = (process.env.APP_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+      res.json({
+        ok: true,
+        email: target.email,
+        purpose,
+        setupUrl: `${base}/representative-setup.html?token=${token}`,
+        expiresAt: expiresAt.toISOString(),
+      });
+    } catch (err) {
+      console.error('[auth] resend representative setup link failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+// POST /api/auth/representative/accounts/:id/deactivate — representative
+// only; immediately revokes that representative's sessions. Cannot
+// deactivate yourself, and cannot deactivate the last representative who
+// can actually log in (active with a password set).
+router.post(
+  '/representative/accounts/:id/deactivate',
+  requirePlatformRepresentative,
+  loginLimiter,
+  async (req: Request, res: Response) => {
+    try {
+      const actor = representativeActor(req);
+      const id = String(req.params.id || '');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+        res.status(404).json({ error: 'Representative account not found.' });
+        return;
+      }
+      if (id === actor.id) {
+        res.status(400).json({ error: 'You cannot deactivate your own representative account.' });
+        return;
+      }
+      const { rows } = await query(
+        'SELECT id, email, password_hash, is_active FROM platform_representatives WHERE id = $1',
+        [id]
+      );
+      if (!rows.length) {
+        res.status(404).json({ error: 'Representative account not found.' });
+        return;
+      }
+      const target = rows[0];
+      if (!target.is_active) {
+        res.status(400).json({ error: 'That representative account is already deactivated.' });
+        return;
+      }
+      if (target.password_hash) {
+        const { rows: others } = await query(
+          `SELECT COUNT(*)::int AS n FROM platform_representatives
+            WHERE id <> $1 AND is_active = true AND password_hash IS NOT NULL`,
+          [id]
+        );
+        if (!others[0]?.n) {
+          res.status(400).json({ error: 'You cannot deactivate the last active representative.' });
+          return;
+        }
+      }
+      const { rows: updated } = await query(
+        `UPDATE platform_representatives
+            SET is_active = false, deactivated_at = now(),
+                deactivated_by_representative_id = $2, deactivated_by_email = $3,
+                updated_at = now()
+          WHERE id = $1
+          RETURNING id, email, is_active, last_login_at, created_at, deactivated_at, deactivated_by_email`,
+        [id, actor.id, actor.email]
+      );
+      await query(`DELETE FROM sessions WHERE sess ->> 'representativeId' = $1`, [id]);
+      res.json({
+        ok: true,
+        representative: {
+          id: updated[0].id,
+          email: updated[0].email,
+          isActive: updated[0].is_active,
+          hasPassword: !!target.password_hash,
+          status: 'deactivated',
+          lastLoginAt: updated[0].last_login_at,
+          createdAt: updated[0].created_at,
+          deactivatedAt: updated[0].deactivated_at,
+          deactivatedByEmail: updated[0].deactivated_by_email,
+        },
+      });
+    } catch (err) {
+      console.error('[auth] deactivate representative account failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+// POST /api/auth/representative/accounts/:id/reactivate — representative
+// only; restores login for a deactivated account. If it never had a
+// password, it stays 'setup pending' until a setup link is used.
+router.post(
+  '/representative/accounts/:id/reactivate',
+  requirePlatformRepresentative,
+  loginLimiter,
+  async (req: Request, res: Response) => {
+    try {
+      const actor = representativeActor(req);
+      const id = String(req.params.id || '');
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+        res.status(404).json({ error: 'Representative account not found.' });
+        return;
+      }
+      const { rows: updated } = await query(
+        `UPDATE platform_representatives
+            SET is_active = true, reactivated_at = now(),
+                reactivated_by_representative_id = $2, reactivated_by_email = $3,
+                updated_at = now()
+          WHERE id = $1 AND is_active = false
+          RETURNING id, email, password_hash, is_active, last_login_at, created_at,
+                    deactivated_at, deactivated_by_email, reactivated_at, reactivated_by_email`,
+        [id, actor.id, actor.email]
+      );
+      if (!updated.length) {
+        res.status(400).json({ error: 'That representative account is already active or was not found.' });
+        return;
+      }
+      const r = updated[0];
+      res.json({
+        ok: true,
+        representative: {
+          id: r.id,
+          email: r.email,
+          isActive: r.is_active,
+          hasPassword: !!r.password_hash,
+          status: r.password_hash ? 'active' : 'setup_pending',
+          lastLoginAt: r.last_login_at,
+          createdAt: r.created_at,
+          deactivatedAt: r.deactivated_at,
+          deactivatedByEmail: r.deactivated_by_email,
+          reactivatedAt: r.reactivated_at,
+          reactivatedByEmail: r.reactivated_by_email,
+        },
+      });
+    } catch (err) {
+      console.error('[auth] reactivate representative account failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
 // GET /api/auth/representative/setup/:token — validates a setup/reset link
 // without consuming it. Invalid, expired, and used links look the same.
 router.get('/representative/setup/:token', loginLimiter, async (req: Request, res: Response) => {

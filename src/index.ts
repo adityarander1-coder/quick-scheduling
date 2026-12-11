@@ -90,6 +90,8 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
     (req.method === 'POST' && path === '/auth/logout') ||
     path === '/auth/representative/me' ||
     path === '/auth/representative/change-password' ||
+    path === '/auth/representative/accounts' ||
+    path.startsWith('/auth/representative/accounts/') ||
     path === '/auth/company-approvals' ||
     path.startsWith('/auth/company-approvals/') ||
     path === '/auth/company-accounts' ||
