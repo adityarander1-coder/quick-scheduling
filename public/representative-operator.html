@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Representative password reset (operator) — Quick Scheduling</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body class="auth-blue">
+<div class="container narrow">
+  <div class="brand">
+    <div class="brand-tile" aria-hidden="true">◈</div>
+    <h1>Quick Scheduling Representative</h1>
+    <p>Representative password reset (operator)</p>
+  </div>
+  <div class="card">
+    <div id="error" class="alert alert-error hidden" role="alert"></div>
+    <div id="result" class="hidden" role="status">
+      <div class="alert" style="background:#e6f7f0;color:#075e54">
+        <p id="result-summary" style="margin:0 0 .5rem;font-weight:700"></p>
+        <p style="margin:0;overflow-wrap:anywhere"><a id="setup-link" href="#"></a></p>
+      </div>
+      <button type="button" id="copy-link" style="margin-bottom:1rem">Copy link</button>
+      <p id="copy-note" class="hidden" style="color:#607d85;margin:-.5rem 0 1rem">Copied.</p>
+    </div>
+    <form id="operator-form" novalidate>
+      <label>Representative email
+        <input type="email" id="email" autocomplete="off" value="adityarander@gmail.com" required>
+      </label>
+      <label>Operator key
+        <input type="password" id="operator-key" autocomplete="off" required>
+      </label>
+      <p style="color:#607d85;line-height:1.5">Paste the operator key from the server settings. It is sent once to make the link and is never stored on this page.</p>
+      <button type="submit" id="submit">Make reset link</button>
+    </form>
+  </div>
+</div>
+<script>
+(function(){
+  var form=document.getElementById('operator-form'),
+      errorBox=document.getElementById('error'),
+      resultBox=document.getElementById('result'),
+      summary=document.getElementById('result-summary'),
+      setupLink=document.getElementById('setup-link'),
+      copyBtn=document.getElementById('copy-link'),
+      copyNote=document.getElementById('copy-note'),
+      submit=document.getElementById('submit'),
+      keyInput=document.getElementById('operator-key');
+  function showError(message){
+    errorBox.textContent=message;
+    errorBox.classList.remove('hidden');
+  }
+  function clearMessages(){
+    errorBox.textContent='';
+    errorBox.classList.add('hidden');
+    resultBox.classList.add('hidden');
+    copyNote.classList.add('hidden');
+    summary.textContent='';
+    setupLink.textContent='';
+    setupLink.removeAttribute('href');
+  }
+  copyBtn.addEventListener('click',function(){
+    var url=setupLink.href;
+    if(!url)return;
+    function done(){copyNote.classList.remove('hidden');}
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(url).then(done).catch(function(){});
+    }else{
+      var ta=document.createElement('textarea');
+      ta.value=url;
+      document.body.appendChild(ta);
+      ta.select();
+      try{document.execCommand('copy');done();}catch(e){}
+      document.body.removeChild(ta);
+    }
+  });
+  form.addEventListener('submit',function(e){
+    e.preventDefault();
+    if(submit.disabled)return;
+    clearMessages();
+    var email=document.getElementById('email').value.trim();
+    var key=keyInput.value;
+    if(!email){showError('Please enter the representative email.');return;}
+    if(!key){showError('Please paste the operator key.');return;}
+    submit.disabled=true;
+    fetch('/api/auth/representative/bootstrap-setup',{
+      method:'POST',
+      headers:{'Content-Type':'application/json','x-representative-bootstrap-secret':key},
+      credentials:'same-origin',
+      body:JSON.stringify({email:email})
+    }).then(function(res){
+      return res.json().then(function(data){return {ok:res.ok,data:data};});
+    }).then(function(result){
+      keyInput.value='';
+      submit.disabled=false;
+      if(result.ok&&result.data&&result.data.setupUrl){
+        var purpose=result.data.purpose==='reset'?'Password reset link':'Password setup link';
+        var expires=result.data.expiresAt?new Date(result.data.expiresAt):null;
+        summary.textContent=purpose+' for '+(result.data.email||email)+
+          (expires&&!isNaN(expires.getTime())?' — expires '+expires.toLocaleString():'')+
+          '. It works once.';
+        setupLink.href=result.data.setupUrl;
+        setupLink.textContent=result.data.setupUrl;
+        resultBox.classList.remove('hidden');
+      }else{
+        showError((result.data&&result.data.error)||'Could not make the reset link.');
+      }
+    }).catch(function(){
+      keyInput.value='';
+      submit.disabled=false;
+      showError('Network error. Please check your connection and try again.');
+    });
+  });
+})();
+</script>
+</body>
+</html>
