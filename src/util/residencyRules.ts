@@ -116,22 +116,26 @@ export function asRange(cell: unknown): Range {
   return { min: 0, max: 52 };
 }
 
-/** Sum minimums per rotation across the given PGY tables. */
+/** Sum minimums per rotation across the given PGY tables. Clinic is
+ * never a min/max rotation, so a clinic cell never counts. */
 export function sumRotationMins(weeks: WeeksTable, pgys: string[]): Record<string, number> {
   const out: Record<string, number> = {};
   for (const pgy of pgys) {
     for (const [rot, cell] of Object.entries(weeks[pgy] || {})) {
+      if (isClinicRotation(rot)) continue;
       out[rot] = (out[rot] || 0) + asRange(cell).min;
     }
   }
   return out;
 }
 
-/** Sum maximums per rotation across the given PGY tables. */
+/** Sum maximums per rotation across the given PGY tables. Clinic is
+ * never a min/max rotation, so a clinic cell never counts. */
 export function sumRotationMaxes(weeks: WeeksTable, pgys: string[]): Record<string, number> {
   const out: Record<string, number> = {};
   for (const pgy of pgys) {
     for (const [rot, cell] of Object.entries(weeks[pgy] || {})) {
+      if (isClinicRotation(rot)) continue;
       out[rot] = (out[rot] || 0) + asRange(cell).max;
     }
   }
@@ -197,12 +201,18 @@ export function validateMinMaxRanges(
     // Clinic weeks come only from a group's cadence (Deepika,
     // 2026-12-10 — clinic has NO min/max): the caller passes the
     // clinic weeks that PGY already has spoken for, so the minimums
-    // are judged against the weeks actually left in the year.
+    // are judged against the weeks actually left in the year. Clinic
+    // alone never flags a year, though (Deepika, 2026-12-26): with no
+    // min/max set, the cadence count by itself read as "maximums add
+    // up to 10 weeks" and blocked a clinic-only rotations fill. Only
+    // a set min/max cell makes the year judgeable; clinic then counts
+    // toward the sums, and a clinic cell never counts at all.
     const clinicTaken = Math.max(0, Math.floor(Number(clinicPerPgy?.[pgy]) || 0));
     let minSum = clinicTaken;
     let maxSum = clinicTaken;
-    let anySet = clinicTaken > 0;
+    let anySet = false;
     for (const [rot, cell] of Object.entries(year)) {
+      if (isClinicRotation(rot)) continue;
       const { min, max } = asRange(cell);
       if (min > max) push(pgy, `${pgy}: "${rot}" minimum ${min} is above maximum ${max} — lower the minimum or raise the maximum.`);
       minSum += min;

@@ -356,11 +356,15 @@ async function buildPreview(
   // BEFORE autofill runs: a clinic group covering residents who are
   // no longer active residents fails here, naming the group.
   failures.push(...clinicGroupWarnings(groups, residents));
-  // Min/max range violations notify right away and block autofill for
-  // the year until fixed (Deepika, 2026-12-10): a violation blocks
-  // only the years that need its PGY (a run-total violation blocks
-  // every year). Clinic weeks come only from group cadences, so the
-  // clinic weeks already spoken for by cadence count against the 52.
+  // Min/max range violations notify right away and block Filling the
+  // blocks for the year until fixed (Deepika, 2026-12-10): a
+  // violation blocks only the years that need its PGY (a run-total
+  // violation blocks every year). Clinic weeks come only from group
+  // cadences, so the clinic weeks already spoken for by cadence count
+  // against the 52. Filling rotations is a separate option and never
+  // requires min/max or Filling the blocks (Deepika, 2026-12-26 —
+  // clinic-only rotations fill was blocked by "maximums add up to 10
+  // weeks"), so range errors never block a rotations run.
   const clinicPerPgy: Record<string, number> = {};
   for (const g of groups) {
     if (g.cadenceWeeks == null) continue;
@@ -375,8 +379,10 @@ async function buildPreview(
   const yearPgyOf = (r: any, academicYear: number): string => nextPgy(pgyOfJobRole(r.jobRoleName)!, academicYear - 1);
   const neededPgys = new Set<string>();
   for (const y of yearsToBuild) for (const r of residents) neededPgys.add(yearPgyOf(r, y));
-  for (const re of validateMinMaxRanges(rules.weeks, clinicPerPgy)) {
-    if (re.pgy === null || neededPgys.has(re.pgy)) failures.push(re.message);
+  if (opts.mode === 'blocks') {
+    for (const re of validateMinMaxRanges(rules.weeks, clinicPerPgy)) {
+      if (re.pgy === null || neededPgys.has(re.pgy)) failures.push(re.message);
+    }
   }
   // A maximum above an ACGME maximum is a notification, not a block
   // (Deepika, 2026-12-10): the run still proceeds, and the warnings
