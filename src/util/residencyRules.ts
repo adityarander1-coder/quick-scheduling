@@ -716,16 +716,59 @@ export function validateCadence(cadenceWeeks: number | null | undefined): string
   return null;
 }
 
-/** Clinic weeks in one 52-week year on a cadence of every Nth week (weeks N, 2N, 3N, ...). */
-export function cadenceClinicCount(cadenceWeeks: number): number {
-  return Math.floor(52 / cadenceWeeks);
+/**
+ * 0-indexed week positions of clinic in one 52-week academic year
+ * (Deepika, 2026-12-26 — "fill all of them no drop offs"): the cadence
+ * is anchored on the group's own start date — the start week is a
+ * clinic week, then every Nth week after it — and EVERY cadence week
+ * falling inside the year is placed. 52 weeks at every-5th-week is 10
+ * rounds plus 2 leftover weeks, so a group whose cadence lands 11
+ * times in the year gets 11 clinic weeks and groups starting a week
+ * apart are staggered, never identical. No floor(52/N) cap.
+ * With no group start date there is nothing to anchor on, so the old
+ * year-relative positions (weeks N, 2N, ...) are used.
+ */
+export function cadenceWeekPositions(
+  cadenceWeeks: number,
+  groupStartDate?: string | null,
+  yearStart?: Date,
+): number[] {
+  const out: number[] = [];
+  if (!groupStartDate || !yearStart) {
+    for (let w = cadenceWeeks; w <= 52; w += cadenceWeeks) out.push(w - 1);
+    return out;
+  }
+  const anchor = mondayOf(groupStartDate);
+  const weekMs = 7 * 24 * 60 * 60 * 1000;
+  const firstK = Math.max(0, Math.ceil((yearStart.getTime() - anchor.getTime()) / (cadenceWeeks * weekMs)));
+  for (let k = firstK; ; k++) {
+    const pos = Math.round((anchor.getTime() + k * cadenceWeeks * weekMs - yearStart.getTime()) / weekMs);
+    if (pos >= 52) break;
+    if (pos >= 0) out.push(pos);
+  }
+  return out;
 }
 
-/** 0-indexed week positions of clinic on a cadence of every Nth week (week N is index N-1). */
-export function cadenceWeekPositions(cadenceWeeks: number): number[] {
-  const out: number[] = [];
-  for (let w = cadenceWeeks; w <= 52; w += cadenceWeeks) out.push(w - 1);
-  return out;
+/**
+ * Most clinic weeks this group can have in one 52-week year, for the
+ * min/max range check when no specific year is being built: cadence
+ * weeks in the first 52 weeks from the group's start, capped by the
+ * group's end date (a one-week group counts 1). The real count in a
+ * built year comes from cadenceWeekPositions.
+ */
+export function cadenceMaxClinicCount(
+  group: { cadenceWeeks: number | null; startDate?: string | null; endDate?: string | null },
+): number {
+  if (group.cadenceWeeks == null) return 0;
+  if (!group.startDate) return Math.ceil(52 / group.cadenceWeeks);
+  const anchor = mondayOf(group.startDate);
+  let count = 0;
+  for (let k = 0; k * group.cadenceWeeks < 52; k++) {
+    const monday = addDays(anchor, k * group.cadenceWeeks * 7);
+    if (group.endDate && isoDate(monday) > group.endDate) break;
+    count++;
+  }
+  return count;
 }
 
 /**

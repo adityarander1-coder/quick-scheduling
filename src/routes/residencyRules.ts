@@ -54,7 +54,7 @@ import {
   fillYearRanges,
   buildYearPlan,
   blockLengthOf,
-  cadenceClinicCount,
+  cadenceMaxClinicCount,
   cadenceWeekPositions,
   countResidentsByPgy,
   isClinicRotation,
@@ -204,7 +204,9 @@ function clinicPositionsForResident(
   group: ClinicGroup | null, yearStart: Date,
 ): { positions: number[]; skippedOutOfWindow: number } {
   if (!group || group.cadenceWeeks == null) return { positions: [], skippedOutOfWindow: 0 };
-  const raw = cadenceWeekPositions(group.cadenceWeeks);
+  // Anchored on the group's own start date, every cadence week in
+  // the year placed — no drop-offs (Deepika, 2026-12-26).
+  const raw = cadenceWeekPositions(group.cadenceWeeks, group.startDate, yearStart);
   const positions: number[] = [];
   let skippedOutOfWindow = 0;
   for (const pos of raw) {
@@ -365,18 +367,24 @@ async function buildPreview(
   // requires min/max or Filling the blocks (Deepika, 2026-12-26 —
   // clinic-only rotations fill was blocked by "maximums add up to 10
   // weeks"), so range errors never block a rotations run.
+  const yearPgyOf = (r: any, academicYear: number): string => nextPgy(pgyOfJobRole(r.jobRoleName)!, academicYear - 1);
+  // Real clinic count per PGY (Deepika, 2026-12-26): groups staggered
+  // by start date get 10 or 11 cadence weeks in a year, so the range
+  // check uses the actual maximum count among that PGY's groups in
+  // the years being built — never floor(52/cadence).
   const clinicPerPgy: Record<string, number> = {};
   for (const g of groups) {
     if (g.cadenceWeeks == null) continue;
-    const count = cadenceClinicCount(g.cadenceWeeks);
-    for (const id of g.memberIds) {
-      const r = residents.find((x: any) => String(x.id) === String(id));
-      if (!r) continue;
-      const p = pgyOfJobRole(r.jobRoleName)!;
-      clinicPerPgy[p] = Math.max(clinicPerPgy[p] || 0, count);
+    for (const y of yearsToBuild) {
+      const count = clinicPositionsForResident(g, yearStartOf(y)).positions.length;
+      for (const id of g.memberIds) {
+        const r = residents.find((x: any) => String(x.id) === String(id));
+        if (!r) continue;
+        const p = yearPgyOf(r, y);
+        clinicPerPgy[p] = Math.max(clinicPerPgy[p] || 0, count);
+      }
     }
   }
-  const yearPgyOf = (r: any, academicYear: number): string => nextPgy(pgyOfJobRole(r.jobRoleName)!, academicYear - 1);
   const neededPgys = new Set<string>();
   for (const y of yearsToBuild) for (const r of residents) neededPgys.add(yearPgyOf(r, y));
   if (opts.mode === 'blocks') {
@@ -663,7 +671,9 @@ async function buildPreview(
             message: `${plan.name}: ${skippedOutOfWindow} clinic week${skippedOutOfWindow === 1 ? '' : 's'} of clinic group "${myGroup.name}" fall outside the group's dates or days, so they were not placed.`,
           });
         }
-        for (let y = academicYear + 1; y <= 3; y++) futureClinicMin += cadenceClinicCount(myGroup.cadenceWeeks ?? 0);
+        for (let y = academicYear + 1; y <= 3; y++) {
+          futureClinicMin += clinicPositionsForResident(myGroup, yearStartOf(y)).positions.length;
+        }
       }
       const futureMins: Record<string, number> = {};
       for (let y = academicYear + 1; y <= 3; y++) {
@@ -850,7 +860,7 @@ async function clinicPerPgy(companyId: string): Promise<Record<string, number>> 
   const out: Record<string, number> = {};
   for (const g of groups) {
     if (g.cadenceWeeks == null) continue;
-    const count = cadenceClinicCount(g.cadenceWeeks);
+    const count = cadenceMaxClinicCount(g);
     for (const id of g.memberIds) {
       const r = residents.find((x: any) => String(x.id) === String(id));
       if (!r) continue;
