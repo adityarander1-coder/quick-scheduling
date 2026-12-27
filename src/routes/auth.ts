@@ -1120,6 +1120,11 @@ router.get(
                 COALESCE(c.deactivated_by_email, deactivated_by.name) AS "deactivatedByName",
                 c.reactivated_at AS "reactivatedAt",
                 COALESCE(c.reactivated_by_email, reactivated_by.name) AS "reactivatedByName",
+                c.billing_status AS "billingStatus",
+                c.trial_ends_at AS "trialEndsAt",
+                (c.stripe_subscription_id IS NOT NULL) AS "hasSubscription",
+                c.trial_reset_at AS "trialResetAt",
+                c.trial_reset_by_email AS "trialResetByName",
                 owner.name AS "contactName", owner.email AS "contactEmail",
                 last_login."lastLoginAt",
                 inst.id AS "institutionId", inst.legal_name AS "institutionName",
@@ -1276,6 +1281,83 @@ router.post(
       await setCompanyAccountStatus(req, res, false);
     } catch (err) {
       console.error('[auth] reactivate company failed:', err);
+      res.status(500).json({ error: 'Something went wrong. Please try again.' });
+    }
+  }
+);
+
+// POST /api/auth/company-accounts/:companyId/reset-trial — representative
+// only (Deepika, 2026-12-26). Resets billing to a fresh 30-day trial so a
+// test company never blocks on an expired trial. A company with a Stripe
+// subscription is a paying company: refuse and change nothing.
+router.post(
+  '/company-accounts/:companyId/reset-trial',
+  requirePlatformRepresentative,
+  async (req: Request, res: Response) => {
+    try {
+      const companyId = String(req.params.companyId || '');
+      if (!UUID_RE.test(companyId)) {
+        res.status(404).json({ error: 'Company not found.' });
+        return;
+      }
+      const { rows: existing } = await query(
+        `SELECT id, name, billing_status, trial_ends_at, stripe_subscription_id
+           FROM companies WHERE id = $1`,
+        [companyId]
+      );
+      if (!existing.length) {
+        res.status(404).json({ error: 'Company not found.' });
+        return;
+      }
+      if (existing[0].stripe_subscription_id) {
+        res.status(409).json({
+          error:
+            'That company has a Stripe subscription, so its trial cannot be reset. ' +
+            'Nothing was changed.',
+          billingStatus: existing[0].billing_status,
+          hasSubscription: true,
+        });
+        return;
+      }
+      const actor = representativeActor(req);
+      const { rows } = await query(
+        `UPDATE companies
+            SET billing_status = 'trial',
+                trial_ends_at = now() + interval '30 days',
+                billing_updated_at = now(),
+                trial_reset_at = now(),
+                trial_reset_by_representative_id = $2,
+                trial_reset_by_email = $3
+          WHERE id = $1
+            AND stripe_subscription_id IS NULL
+          RETURNING id, name, billing_status, trial_ends_at,
+                    trial_reset_at, trial_reset_by_representative_id, trial_reset_by_email`,
+        [companyId, actor.id, actor.email]
+      );
+      if (!rows.length) {
+        // Subscription appeared between the check and the update.
+        res.status(409).json({
+          error:
+            'That company has a Stripe subscription, so its trial cannot be reset. ' +
+            'Nothing was changed.',
+          hasSubscription: true,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        company: {
+          id: rows[0].id,
+          name: rows[0].name,
+          billingStatus: rows[0].billing_status,
+          trialEndsAt: rows[0].trial_ends_at,
+          trialResetAt: rows[0].trial_reset_at,
+          trialResetBy: rows[0].trial_reset_by_representative_id,
+          trialResetByEmail: rows[0].trial_reset_by_email,
+        },
+      });
+    } catch (err) {
+      console.error('[auth] reset company trial failed:', err);
       res.status(500).json({ error: 'Something went wrong. Please try again.' });
     }
   }

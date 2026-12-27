@@ -52,7 +52,7 @@
     </section>
 
     <section id="panel-accounts" class="hidden">
-      <p class="muted">Deactivating a company immediately signs out its users and blocks sign-in and company access, while preserving all data. Branch companies are grouped under their institution.</p>
+      <p class="muted">Deactivating a company immediately signs out its users and blocks sign-in and company access, while preserving all data. Branch companies are grouped under their institution. Reset trial gives a company a fresh 30-day trial; a company with a Stripe subscription cannot be reset.</p>
       <div id="accounts-list"><p class="muted">Loading…</p></div>
     </section>
 
@@ -129,11 +129,14 @@
     var audit=[];
     if(row.deactivatedAt)audit.push('Deactivated '+fmt(row.deactivatedAt)+(row.deactivatedByName?' by '+row.deactivatedByName:''));
     if(row.reactivatedAt)audit.push('Reactivated '+fmt(row.reactivatedAt)+(row.reactivatedByName?' by '+row.reactivatedByName:''));
-    var meta=[row.branchKind==='main'?'Main branch':(row.institutionId?'Branch':''),contact,row.createdAt?'Created '+fmt(row.createdAt):'',row.lastLoginAt?'Last login '+fmt(row.lastLoginAt):'No successful login recorded',audit.join(' · ')].filter(Boolean).join(' · ');
+    if(row.trialResetAt)audit.push('Trial reset '+fmt(row.trialResetAt)+(row.trialResetByName?' by '+row.trialResetByName:''));
+    var billing=row.hasSubscription?'Billing: Stripe subscription':('Billing: '+(row.billingStatus||'trial')+(row.trialEndsAt?' · trial ends '+fmt(row.trialEndsAt):''));
+    var meta=[row.branchKind==='main'?'Main branch':(row.institutionId?'Branch':''),contact,billing,row.createdAt?'Created '+fmt(row.createdAt):'',row.lastLoginAt?'Last login '+fmt(row.lastLoginAt):'No successful login recorded',audit.join(' · ')].filter(Boolean).join(' · ');
     var action='';
     if(row.status==='active')action='<button class="danger" type="button" data-company-action="deactivate" data-company-id="'+esc(row.id)+'" data-company-name="'+esc(row.name)+'" data-branch-kind="'+esc(row.branchKind||'')+'">Deactivate</button>';
     else if(row.status==='deactivated')action='<button class="primary" type="button" data-company-action="reactivate" data-company-id="'+esc(row.id)+'" data-company-name="'+esc(row.name)+'">Reactivate</button>';
     else if(row.status==='pending')action='<span class="muted">Use Company approvals</span>';
+    action+='<button class="secondary" type="button" data-company-action="reset-trial" data-company-id="'+esc(row.id)+'" data-company-name="'+esc(row.name)+'">Reset trial</button>';
     var badgeClass=row.status==='active'?'active-badge':row.status==='deactivated'?'deactivated-badge':'pending-badge';
     return '<div class="row"><div><strong>'+esc(row.name)+'</strong> <span class="badge '+badgeClass+'">'+esc(statusLabel(row))+'</span>'+(meta?'<div class="meta">'+esc(meta)+'</div>':'')+'</div><span class="actions">'+action+'</span></div>';
   }
@@ -141,7 +144,7 @@
     if(!window.confirm(message))return;
     button.disabled=true;
     api(url,{method:'POST'}).then(function(r){
-      if(r.ok){show(success,true);loadAccounts();}
+      if(r.ok){show(typeof success==='function'?success(r.data):success,true);loadAccounts();}
       else{button.disabled=false;show((r.data&&r.data.error)||'Could not update that company account.',false);}
     }).catch(function(){button.disabled=false;show('Could not update that company account.',false);});
   }
@@ -180,8 +183,13 @@
           var action=button.getAttribute('data-company-action'),name=button.getAttribute('data-company-name');
           var message=action==='deactivate'
             ?'Deactivate '+name+'? Its users will be signed out immediately and cannot sign in until it is reactivated. All data will be preserved.'+(button.getAttribute('data-branch-kind')==='main'?' Other branches will remain active, but the institution admin cannot sign in, switch branches, or manage the institution until this main branch is reactivated.':'')
-            :'Reactivate '+name+'? Its users will be able to sign in again.';
-          act('/api/auth/company-accounts/'+encodeURIComponent(button.getAttribute('data-company-id'))+'/'+action,message,action==='deactivate'?'Company deactivated.':'Company reactivated.',button);
+            :action==='reset-trial'
+              ?'Reset the trial for '+name+'? It gets a fresh 30-day trial starting now, and changes are allowed again. A company with a Stripe subscription cannot be reset.'
+              :'Reactivate '+name+'? Its users will be able to sign in again.';
+          var success=action==='deactivate'?'Company deactivated.'
+            :action==='reset-trial'?function(data){return 'Trial reset for '+name+'. New trial ends '+fmt(data&&data.company&&data.company.trialEndsAt)+'.';}
+            :'Company reactivated.';
+          act('/api/auth/company-accounts/'+encodeURIComponent(button.getAttribute('data-company-id'))+'/'+action,message,success,button);
         });
       });
       box.querySelectorAll('[data-institution-action]').forEach(function(button){
