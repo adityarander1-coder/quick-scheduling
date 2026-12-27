@@ -1219,12 +1219,12 @@ router.post('/autofill/apply', requireRole('owner', 'scheduler'), async (req: Re
       for (const year of result.yearsBuilt) {
         if (mode === 'rotations') {
           await tx.query(
-            `DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2 AND source IN ('rotation','clinic')`,
+            `DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2 AND status = 'draft' AND source IN ('rotation','clinic')`,
             [companyId, year],
           );
         } else {
           await tx.query(
-            `DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2 AND source = 'block'`,
+            `DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2 AND status = 'draft' AND source = 'block'`,
             [companyId, year],
           );
         }
@@ -1388,15 +1388,211 @@ router.delete('/drafts', requireRole('owner', 'scheduler'), async (req: Request,
     const companyId = req.session.companyId!;
     const academicYear = Number(req.query?.academicYear || 0);
     if (academicYear) {
-      await query(`DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2`, [companyId, academicYear]);
+      await query(`DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2 AND status = 'draft'`, [companyId, academicYear]);
       await query(`DELETE FROM residency_draft_notices WHERE company_id = $1 AND academic_year = $2`, [companyId, academicYear]);
     } else {
-      await query(`DELETE FROM residency_draft_blocks WHERE company_id = $1`, [companyId]);
+      await query(`DELETE FROM residency_draft_blocks WHERE company_id = $1 AND status = 'draft'`, [companyId]);
       await query(`DELETE FROM residency_draft_notices WHERE company_id = $1`, [companyId]);
     }
     res.json({ ok: true });
   } catch (err) {
     console.error('[residency-rules] clear drafts failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// ---- Resident schedule page (Deepika, 2026-12-26) ----
+// Separate page inside Quick Scheduling ("seperate pages for now"),
+// connected to the main schedule on publish: draft blocks show marked
+// draft on the Resident schedule page only (never in main views), and
+// Approve & publish turns one academic year's draft blocks into real
+// published shifts residents can see. Main rotations/targets/draft
+// logic are untouched.
+
+async function residencyProgramOn(companyId: string): Promise<boolean> {
+  const { rows } = await query('SELECT residency_program FROM companies WHERE id = $1', [companyId]);
+  return !!(rows.length && rows[0].residency_program);
+}
+
+// GET /api/residency-rules/schedule-page?from=&to= — everything the
+// Resident schedule page renders (owner/scheduler, residency only).
+// ?probe=1 answers only whether the page exists for this company
+// (nav entry visibility). Published entries are the residents' real
+// published shifts, so the page and the main schedule agree.
+router.get('/schedule-page', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    const residencyProgram = await residencyProgramOn(companyId);
+    if (String(req.query?.probe || '') === '1' || !residencyProgram) {
+      res.json({ residencyProgram, shiftTypes: [], departments: [], residents: [], drafts: [], published: [], draftSummary: [] });
+      return;
+    }
+    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+    const from = dateRe.test(String(req.query?.from || '')) ? String(req.query!.from) : isoDate(new Date());
+    const to = dateRe.test(String(req.query?.to || '')) ? String(req.query!.to) : isoDate(addDays(new Date(from + 'T12:00:00Z'), 370));
+    const [types, depts, residents, drafts, published, summary] = await Promise.all([
+      query(
+        `SELECT st.id, st.name, st.start_time AS "startTime", st.end_time AS "endTime", st.color,
+                COALESCE((SELECT json_agg(std.department_id) FROM shift_type_departments std WHERE std.shift_type_id = st.id), '[]') AS "departmentIds"
+         FROM shift_types st WHERE st.company_id = $1 AND st.is_active = true ORDER BY st.sort_order, st.name`,
+        [companyId],
+      ),
+      query('SELECT id, name FROM departments WHERE company_id = $1 ORDER BY name', [companyId]),
+      companyResidents(companyId),
+      query(
+        `SELECT b.id, b.user_id AS "userId",
+                TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS "residentName",
+                b.rotation_name AS "rotation", b.pgy, b.start_date::text AS "startDate",
+                b.end_date::text AS "endDate", b.weeks, b.academic_year AS "academicYear", b.source
+         FROM residency_draft_blocks b JOIN users u ON u.id = b.user_id
+         WHERE b.company_id = $1 AND b.status = 'draft' AND b.start_date <= $3 AND b.end_date >= $2
+         ORDER BY b.start_date, "residentName"`,
+        [companyId, from, to],
+      ),
+      query(
+        `SELECT s.user_id AS "userId",
+                TRIM(COALESCE(u.first_name,'') || ' ' || COALESCE(u.last_name,'')) AS "residentName",
+                st.name AS "rotation", s.date::text AS "date"
+         FROM shifts s
+         JOIN users u ON u.id = s.user_id
+         JOIN shift_types st ON st.id = s.shift_type_id
+         LEFT JOIN job_roles jr ON jr.id = u.job_role_id
+         WHERE s.company_id = $1 AND s.published = true AND s.date BETWEEN $2 AND $3
+           AND COALESCE(jr.name, u.job_role) ~* '^PGY-[123]$'
+         ORDER BY s.date, "residentName"`,
+        [companyId, from, to],
+      ),
+      query(
+        `SELECT academic_year AS "academicYear", COUNT(*)::int AS blocks,
+                COUNT(DISTINCT user_id)::int AS residents,
+                COUNT(*) FILTER (WHERE source = 'clinic')::int AS "clinicBlocks",
+                MIN(start_date)::text AS "firstDate", MAX(end_date)::text AS "lastDate"
+         FROM residency_draft_blocks
+         WHERE company_id = $1 AND status = 'draft'
+         GROUP BY academic_year ORDER BY academic_year`,
+        [companyId],
+      ),
+    ]);
+    const deptRows = await query(
+      'SELECT id, department_id AS "departmentId" FROM users WHERE company_id = $1',
+      [companyId],
+    );
+    const deptByUser = new Map(deptRows.rows.map((r: any) => [r.id, r.departmentId]));
+    res.json({
+      residencyProgram,
+      from, to,
+      shiftTypes: types.rows,
+      departments: depts.rows,
+      residents: residents.map((u: any) => ({
+        id: u.id, name: u.name, pgy: pgyOfJobRole(u.jobRoleName), departmentId: deptByUser.get(u.id) || null,
+      })),
+      drafts: drafts.rows,
+      published: published.rows,
+      draftSummary: summary.rows,
+    });
+  } catch (err) {
+    console.error('[residency-rules] schedule-page failed:', err);
+    res.status(500).json({ error: 'Something went wrong. Please try again.' });
+  }
+});
+
+// POST /api/residency-rules/drafts/publish — Approve & publish one
+// academic year's draft blocks (owner/scheduler, residency only).
+// Each block becomes one published shift per day it covers; a clinic
+// block covers only its clinic group's days of the week (all days
+// when the group has none set). Existing shifts on the same
+// person/date/type are published, never duplicated. The year's
+// blocks are marked published and its end-of-fill notices cleared;
+// other years' drafts are untouched. Publishing a year with no draft
+// blocks left is refused, so a double tap cannot duplicate.
+router.post('/drafts/publish', requireRole('owner', 'scheduler'), async (req: Request, res: Response) => {
+  try {
+    const companyId = req.session.companyId!;
+    if (!(await residencyProgramOn(companyId))) {
+      res.status(403).json({ error: 'The Resident schedule page is for residency programs only.' });
+      return;
+    }
+    const academicYear = Number(req.body?.academicYear || 0);
+    if (![1, 2, 3].includes(academicYear)) {
+      res.status(400).json({ error: 'Pick which year to approve and publish (Year 1, 2 or 3).' });
+      return;
+    }
+    const outcome = await withTransaction(async (tx) => {
+      const { rows: blocks } = await tx.query(
+        `SELECT id, user_id AS "userId", rotation_name AS "rotation", source,
+                start_date::text AS "startDate", end_date::text AS "endDate"
+         FROM residency_draft_blocks
+         WHERE company_id = $1 AND academic_year = $2 AND status = 'draft'
+         ORDER BY start_date FOR UPDATE`,
+        [companyId, academicYear],
+      );
+      if (!blocks.length) return { error: `Year ${academicYear} has no draft blocks to publish.` };
+      const { rows: typeRows } = await tx.query(
+        'SELECT id, name FROM shift_types WHERE company_id = $1 AND is_active = true',
+        [companyId],
+      );
+      const typeByName = new Map(typeRows.map((t: any) => [String(t.name).toLowerCase(), t.id]));
+      const missing = [...new Set(blocks.map((b: any) => b.rotation).filter((n: string) => !typeByName.has(n.toLowerCase())))];
+      if (missing.length) {
+        return { error: `Nothing was published — these rotations have no shift type on the schedule: ${missing.join(', ')}.` };
+      }
+      // Clinic days of week per resident, from their clinic group.
+      const { rows: dayRows } = await tx.query(
+        `SELECT m.user_id AS "userId", g.days_json AS days
+         FROM clinic_group_members m JOIN clinic_groups g ON g.id = m.group_id
+         WHERE g.company_id = $1`,
+        [companyId],
+      );
+      const clinicDays = new Map<string, number[] | null>();
+      for (const r of dayRows) {
+        if (!clinicDays.has(r.userId)) clinicDays.set(r.userId, Array.isArray(r.days) && r.days.length ? r.days : null);
+      }
+      let created = 0, alreadyThere = 0;
+      const residentIds = new Set<string>();
+      for (const b of blocks) {
+        residentIds.add(b.userId);
+        const typeId = typeByName.get(String(b.rotation).toLowerCase());
+        const days = b.source === 'clinic' ? clinicDays.get(b.userId) : null;
+        let d = new Date(b.startDate + 'T12:00:00Z');
+        const end = new Date(b.endDate + 'T12:00:00Z');
+        while (d <= end) {
+          if (!days || days.includes(d.getUTCDay())) {
+            const date = isoDate(d);
+            const ins = await tx.query(
+              `INSERT INTO shifts (id, company_id, user_id, shift_type_id, date, published, created_by)
+               VALUES (gen_random_uuid(), $1, $2, $3, $4, true, $5)
+               ON CONFLICT (company_id, user_id, date, shift_type_id) DO NOTHING
+               RETURNING id`,
+              [companyId, b.userId, typeId, date, req.session.userId || null],
+            );
+            if (ins.rows.length) created++;
+            else {
+              alreadyThere++;
+              await tx.query(
+                `UPDATE shifts SET published = true
+                 WHERE company_id = $1 AND user_id = $2 AND date = $3 AND shift_type_id = $4`,
+                [companyId, b.userId, date, typeId],
+              );
+            }
+          }
+          d = addDays(d, 1);
+        }
+      }
+      await tx.query(
+        `UPDATE residency_draft_blocks SET status = 'published', published_at = now(), published_by = $3
+         WHERE company_id = $1 AND academic_year = $2 AND status = 'draft'`,
+        [companyId, academicYear, req.session.userId || null],
+      );
+      await tx.query(
+        'DELETE FROM residency_draft_notices WHERE company_id = $1 AND academic_year = $2',
+        [companyId, academicYear],
+      );
+      return { blocks: blocks.length, residents: residentIds.size, shiftsCreated: created, shiftsAlreadyThere: alreadyThere };
+    });
+    if ((outcome as any).error) { res.status(400).json({ error: (outcome as any).error }); return; }
+    res.json({ ok: true, academicYear, ...(outcome as any) });
+  } catch (err) {
+    console.error('[residency-rules] publish drafts failed:', err);
     res.status(500).json({ error: 'Something went wrong. Please try again.' });
   }
 });

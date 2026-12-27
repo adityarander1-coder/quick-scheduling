@@ -1313,6 +1313,10 @@
     </div>
     <nav class="main-tabs" role="tablist">
       <button class="tab-btn active" data-tab="schedule"><span class="tab-ic">📅</span><span class="tab-tx">Schedule</span></button>
+      <!-- Resident schedule page (Deepika, 2026-12-26): separate page,
+           residency companies + owner/scheduler only; hidden until the
+           server confirms both. -->
+      <button class="tab-btn hidden" id="nav-resident" data-tab="resident"><span class="tab-ic">🏥</span><span class="tab-tx">Resident schedule</span></button>
       <span id="dash-nav" style="display:contents"></span>
       <button class="tab-btn" data-tab="requests"><span class="tab-ic">🔁</span><span class="tab-tx">Requests</span> <span class="req-badge" data-req-badge hidden></span></button>
       <button class="tab-btn" data-tab="messages"><span class="tab-ic">💬</span><span class="tab-tx">Messages</span> <span class="msg-badge" data-msg-badge hidden></span></button>
@@ -3514,6 +3518,8 @@
         }
         var openBtn = $('sched-block-residency');
         if (openBtn) openBtn.addEventListener('click', openDlg);
+        // Resident schedule page opens the same rules box (2026-12-26).
+        window.qsOpenResidencyDlg = openDlg;
         var closeBtn = $('rd-close');
         if (closeBtn) closeBtn.addEventListener('click', closeDlg);
         var dlgEl = $('residency-dlg');
@@ -12655,6 +12661,64 @@ window.qsNpOfferSend = function (btn) {
         init('schedule');
       })();
       </script>
+    </section>
+
+    <!-- Resident schedule page (Deepika, 2026-12-26): separate page like
+         the main schedule (Range/Month/Week/Day/Block views), showing
+         residency draft blocks marked draft plus published shifts solid.
+         Approve & publish puts a year's blocks on the main schedule.
+         Owner/scheduler + residency companies only — server enforces. -->
+    <section id="tab-resident" class="tab-panel">
+      <style>
+        #tab-resident .rs-h1 { margin: 0; font-size: 1.5rem; color: var(--text); }
+        #tab-resident .rs-bar { display: flex; gap: 0.8rem; align-items: center; flex-wrap: wrap; margin-bottom: 0.8rem; }
+        #tab-resident .view-tabs { display: flex; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #fff; flex-wrap: wrap; }
+        #tab-resident .view-tabs button { border: none; background: #fff; color: #102d47; font-weight: 700; font-size: 1rem; padding: 0.6rem 1.1rem; cursor: pointer; }
+        #tab-resident .view-tabs button.active { background: #0e7c86; color: #fff; }
+        #tab-resident select, #tab-resident input[type="date"] { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font-size: 0.95rem; color: var(--text); }
+        #tab-resident .rs-status { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 0.8rem 1rem; margin-bottom: 0.8rem; }
+        #tab-resident .rs-wrap { background: #fff; border: 1px solid var(--border); border-radius: 14px; overflow-x: auto; }
+        #tab-resident table.rs-grid { border-collapse: collapse; min-width: 100%; width: max-content; }
+        #tab-resident .rs-grid td, #tab-resident .rs-grid th { min-width: 132px; }
+        #tab-resident .rs-grid .rs-rowhead { min-width: 150px; }
+        #tab-resident .rs-grid th, #tab-resident .rs-grid td { border-left: 1px solid var(--border); border-bottom: 1px solid var(--border); padding: 8px; text-align: left; vertical-align: top; font-size: 0.88rem; }
+        #tab-resident .rs-grid th { color: var(--dim); font-weight: 700; }
+        #tab-resident .rs-rowhead { min-width: 150px; }
+        #tab-resident .rs-rowhead span { display: block; color: var(--dim); font-size: 0.78rem; font-weight: 400; }
+        #tab-resident .rs-draft { border: 1.5px dashed #0e7c86; border-radius: 10px; padding: 6px 8px; margin-bottom: 4px; background: repeating-linear-gradient(45deg, transparent, transparent 6px, rgba(14,124,134,.10) 6px, rgba(14,124,134,.10) 12px); }
+        #tab-resident .rs-pub { border: 1.5px solid #0e7c86; border-radius: 10px; padding: 6px 8px; margin-bottom: 4px; background: rgba(14,124,134,.14); }
+        #tab-resident .rs-tag { color: var(--dim); font-style: italic; font-size: 0.78rem; }
+        #tab-resident .rs-empty { color: var(--dim); }
+        #tab-resident .rs-month { display: grid; grid-template-columns: repeat(7, minmax(120px, 1fr)); min-width: 860px; }
+        #tab-resident .rs-mday { border-left: 1px solid var(--border); border-bottom: 1px solid var(--border); padding: 6px; min-height: 84px; font-size: 0.8rem; }
+        #tab-resident .rs-mday b { color: var(--dim); }
+        @media (min-width: 900px) { body:has(#tab-resident.active) .app-content { max-width: none; padding: 1.5rem 2rem; } }
+      </style>
+      <div class="rs-bar">
+        <h1 class="rs-h1">Resident schedule</h1>
+        <select id="rs-dept" aria-label="Department"><option value="">All departments</option></select>
+        <span style="flex:1"></span>
+        <button type="button" id="rs-make" class="btn-secondary">🏥 Make resident schedule</button>
+        <label style="font-size:0.9rem;font-weight:600">Year
+          <select id="rs-publish-year" aria-label="Year to approve and publish">
+            <option value="1">Year 1</option><option value="2">Year 2</option><option value="3">Year 3</option>
+          </select></label>
+        <button type="button" id="rs-publish" class="btn">Approve &amp; publish</button>
+      </div>
+      <div class="rs-bar">
+        <div class="view-tabs" role="tablist" aria-label="Resident schedule view">
+          <button type="button" data-rsview="range" role="tab">Range</button>
+          <button type="button" data-rsview="month" role="tab">Month</button>
+          <button type="button" data-rsview="week" role="tab">Week</button>
+          <button type="button" data-rsview="day" role="tab">Day</button>
+          <button type="button" data-rsview="block" role="tab" class="active">Block view</button>
+        </div>
+        <label id="rs-from-wrap" style="font-size:0.9rem;font-weight:600">From <input type="date" id="rs-from"></label>
+        <label id="rs-to-wrap" style="font-size:0.9rem;font-weight:600">To <input type="date" id="rs-to"></label>
+        <button type="button" id="rs-apply" class="btn-secondary">Apply</button>
+      </div>
+      <div class="rs-status" id="rs-status">Loading…</div>
+      <div id="rs-body"></div>
     </section>
 
     <!-- Ask Q-Scheduler tab -->
@@ -31720,8 +31784,202 @@ window.qsNpOfferSend = function (btn) {
     })();
 
 
+    // ---- Resident schedule page (Deepika, 2026-12-26) ----
+    // Separate page, same views as the main schedule. Draft blocks show
+    // marked draft here only; published shifts show solid. Approve &
+    // publish connects a year to the main schedule.
+    (function () {
+      var rs = { view: 'block', data: null, from: '', to: '', dept: '' };
+      function dstr(d) { return d.toISOString().slice(0, 10); }
+      function parse(s) { return new Date(s + 'T12:00:00Z'); }
+      function addD(s, n) { var d = parse(s); d.setUTCDate(d.getUTCDate() + n); return dstr(d); }
+      function monday(s) { var d = parse(s); var day = d.getUTCDay(); d.setUTCDate(d.getUTCDate() + (day === 0 ? -6 : 1 - day)); return dstr(d); }
+      function fmt(s) { return parse(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' }); }
+      function fmtY(s) { return parse(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' }); }
+      function time12(t) {
+        if (!t) return '';
+        var p = String(t).split(':'); var h = Number(p[0]); var m = p[1] || '00';
+        var ap = h >= 12 ? 'PM' : 'AM'; h = h % 12 || 12;
+        return h + ':' + m + ' ' + ap;
+      }
+      function types() {
+        var all = (rs.data && rs.data.shiftTypes) || [];
+        if (!rs.dept) return all;
+        return all.filter(function (t) { return !t.departmentIds || !t.departmentIds.length || t.departmentIds.indexOf(rs.dept) >= 0; });
+      }
+      function residentDeptOk(userId) {
+        if (!rs.dept) return true;
+        var r = ((rs.data && rs.data.residents) || []).find(function (x) { return x.id === userId; });
+        return !r || !r.departmentId || r.departmentId === rs.dept;
+      }
+      // Names for one rotation over [a,b]: draft blocks overlapping,
+      // published shifts inside. A resident in both shows published.
+      function cell(rotation, a, b) {
+        var pub = {}, draft = {};
+        ((rs.data && rs.data.published) || []).forEach(function (p) {
+          if (p.rotation === rotation && p.date >= a && p.date <= b && residentDeptOk(p.userId)) pub[p.residentName] = 1;
+        });
+        ((rs.data && rs.data.drafts) || []).forEach(function (d) {
+          if (d.rotation === rotation && d.startDate <= b && d.endDate >= a && residentDeptOk(d.userId) && !pub[d.residentName]) draft[d.residentName] = 1;
+        });
+        var html = '';
+        var pn = Object.keys(pub).sort(), dn = Object.keys(draft).sort();
+        if (pn.length) html += '<div class="rs-pub">' + pn.map(esc).join('<br>') + '</div>';
+        if (dn.length) html += '<div class="rs-draft">' + dn.map(esc).join('<br>') + '<br><span class="rs-tag">draft</span></div>';
+        return html || '<span class="rs-empty">—</span>';
+      }
+      function grid(cols) { // cols: [{label, a, b}]
+        var html = '<div class="rs-wrap"><table class="rs-grid"><tr><th></th>' +
+          cols.map(function (c) { return '<th>' + esc(c.label) + '</th>'; }).join('') + '</tr>';
+        types().forEach(function (t) {
+          var times = t.startTime ? time12(t.startTime) + ' – ' + time12(t.endTime) : '';
+          html += '<tr><td class="rs-rowhead"><strong>' + esc(t.name) + '</strong>' +
+            (times ? '<span>' + esc(times) + '</span>' : '') + '</td>' +
+            cols.map(function (c) { return '<td>' + cell(t.name, c.a, c.b) + '</td>'; }).join('') + '</tr>';
+        });
+        return html + '</table></div>';
+      }
+      function render() {
+        var body = $('rs-body'); if (!body || !rs.data) return;
+        var from = rs.from, to = rs.to;
+        if (rs.view === 'block') {
+          var cols = [], w = monday(from);
+          while (w <= to && cols.length < 53) { cols.push({ label: 'Week of ' + fmt(w), a: w, b: addD(w, 6) }); w = addD(w, 7); }
+          body.innerHTML = grid(cols);
+        } else if (rs.view === 'day') {
+          body.innerHTML = grid([{ label: fmtY(from), a: from, b: from }]);
+        } else if (rs.view === 'week') {
+          var wcols = [], m = monday(from);
+          for (var i = 0; i < 7; i++) { var ds = addD(m, i); wcols.push({ label: fmt(ds), a: ds, b: ds }); }
+          body.innerHTML = grid(wcols);
+        } else if (rs.view === 'range') {
+          var rcols = [], d = from;
+          while (d <= to && rcols.length < 62) { rcols.push({ label: fmt(d), a: d, b: d }); d = addD(d, 1); }
+          body.innerHTML = grid(rcols) + (d <= to ? '<p style="color:var(--dim)">Showing the first 62 days — narrow the range to see the rest.</p>' : '');
+        } else if (rs.view === 'month') {
+          var first = from.slice(0, 8) + '01';
+          var start = monday(first);
+          var html = '<div class="rs-wrap"><div class="rs-month">';
+          for (var j = 0; j < 42; j++) {
+            var ds2 = addD(start, j);
+            var lines = types().map(function (t) {
+              var c = cell(t.name, ds2, ds2);
+              return c.indexOf('rs-empty') >= 0 ? '' : '<div><strong>' + esc(t.name) + '</strong>' + c + '</div>';
+            }).join('');
+            html += '<div class="rs-mday"><b>' + esc(fmt(ds2)) + '</b>' + lines + '</div>';
+          }
+          body.innerHTML = html + '</div></div>';
+        }
+      }
+      function status() {
+        var el = $('rs-status'); if (!el || !rs.data) return;
+        var sum = rs.data.draftSummary || [];
+        if (!sum.length) {
+          el.innerHTML = '<strong>No draft blocks saved.</strong> Use “Make resident schedule” to fill rotations or blocks — drafts will show here, marked draft, before anything is published.';
+        } else {
+          el.innerHTML = sum.map(function (s) {
+            return '<strong>Year ' + s.academicYear + ' draft:</strong> ' + s.blocks + ' blocks (' + s.clinicBlocks +
+              ' clinic) · ' + s.residents + ' residents · draft only — nothing published';
+          }).join('<br>') + '<br><span style="color:var(--dim)">Draft weeks show hatched. Residents don’t see them until you Approve &amp; publish.</span>';
+        }
+        var yearSel = $('rs-publish-year');
+        if (yearSel && sum.length && !sum.some(function (s) { return String(s.academicYear) === yearSel.value; })) {
+          yearSel.value = String(sum[0].academicYear);
+        }
+        var pubBtn = $('rs-publish');
+        if (pubBtn) pubBtn.disabled = !sum.length;
+      }
+      function load() {
+        if (!rs.from) {
+          var today = dstr(new Date());
+          rs.from = monday(today); rs.to = addD(rs.from, 370);
+          var f = $('rs-from'), t = $('rs-to');
+          if (f) f.value = rs.from; if (t) t.value = rs.to;
+        }
+        // Fetch a little wider than the view so Block weeks at the
+        // edges still show their blocks.
+        var qFrom = addD(rs.from, -7), qTo = addD(rs.to, 7);
+        return api('/api/residency-rules/schedule-page?from=' + qFrom + '&to=' + qTo).then(function (r) {
+          if (!r.ok) { $('rs-status').textContent = (r.data && r.data.error) || 'Could not load the resident schedule.'; return; }
+          rs.data = r.data;
+          var deptSel = $('rs-dept');
+          if (deptSel && deptSel.options.length <= 1) {
+            (r.data.departments || []).forEach(function (d) {
+              var o = document.createElement('option'); o.value = d.id; o.textContent = d.name; deptSel.appendChild(o);
+            });
+          }
+          status(); render();
+        }).catch(function () { $('rs-status').textContent = 'Could not load the resident schedule.'; });
+      }
+      window.qsLoadResidentSchedule = load;
+      document.querySelectorAll('[data-rsview]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          rs.view = b.getAttribute('data-rsview');
+          document.querySelectorAll('[data-rsview]').forEach(function (x) { x.classList.toggle('active', x === b); });
+          var f = $('rs-from'), t = $('rs-to');
+          if (rs.view === 'block' && f && f.value) { rs.from = monday(f.value); rs.to = addD(rs.from, 370); if (t) t.value = rs.to; }
+          if (rs.view === 'day' && f && f.value) { rs.from = f.value; rs.to = f.value; if (t) t.value = rs.to; }
+          if (rs.view === 'week' && f && f.value) { rs.from = monday(f.value); rs.to = addD(rs.from, 6); if (t) t.value = rs.to; }
+          if (rs.view === 'month' && f && f.value) { rs.from = f.value.slice(0, 8) + '01'; rs.to = addD(rs.from, 41); if (t) t.value = rs.to; }
+          load();
+        });
+      });
+      var applyBtn = $('rs-apply');
+      if (applyBtn) applyBtn.addEventListener('click', function () {
+        var f = $('rs-from'), t = $('rs-to');
+        if (f && f.value) rs.from = f.value;
+        if (t && t.value) rs.to = t.value;
+        if (rs.to < rs.from) rs.to = rs.from;
+        load();
+      });
+      var deptSel2 = $('rs-dept');
+      if (deptSel2) deptSel2.addEventListener('change', function () { rs.dept = deptSel2.value; render(); });
+      var makeBtn = $('rs-make');
+      if (makeBtn) makeBtn.addEventListener('click', function () {
+        if (window.qsOpenResidencyDlg) window.qsOpenResidencyDlg();
+      });
+      var rdClose = $('rd-close');
+      if (rdClose) rdClose.addEventListener('click', function () {
+        var panel = $('tab-resident');
+        if (panel && panel.classList.contains('active')) load();
+      });
+      var pubBtn2 = $('rs-publish');
+      if (pubBtn2) pubBtn2.addEventListener('click', function () {
+        var year = Number(($('rs-publish-year') || {}).value || 1);
+        var s = ((rs.data && rs.data.draftSummary) || []).find(function (x) { return x.academicYear === year; });
+        if (!s) { pageError('Year ' + year + ' has no draft blocks to publish.'); return; }
+        if (!window.confirm('Approve and publish Year ' + year + ' — ' + s.blocks + ' draft blocks for ' + s.residents +
+          ' residents? They will appear on the main schedule as published shifts residents can see.')) return;
+        pubBtn2.disabled = true;
+        api('/api/residency-rules/drafts/publish', { method: 'POST', body: JSON.stringify({ academicYear: year }) }).then(function (r) {
+          pubBtn2.disabled = false;
+          if (!r.ok) { pageError((r.data && r.data.error) || 'Could not publish.'); return; }
+          pageSuccess('Published Year ' + year + ': ' + r.data.blocks + ' blocks are now on the main schedule (' +
+            r.data.shiftsCreated + ' shifts created' +
+            (r.data.shiftsAlreadyThere ? ', ' + r.data.shiftsAlreadyThere + ' already there' : '') + ').');
+          load();
+        }).catch(function () { pubBtn2.disabled = false; pageError('Could not publish.'); });
+      });
+      // Nav entry: residency companies + owner/scheduler only.
+      var probed = false;
+      function probeNav() {
+        if (probed) return;
+        if (!(window.currentRole === 'owner' || window.currentRole === 'scheduler')) return;
+        probed = true;
+        api('/api/residency-rules/schedule-page?probe=1').then(function (r) {
+          if (r.ok && r.data && r.data.residencyProgram) {
+            var nav = $('nav-resident');
+            if (nav) nav.classList.remove('hidden');
+          }
+        }).catch(function () { probed = false; });
+      }
+      setInterval(probeNav, 1500);
+      probeNav();
+    })();
+
     var routes = {
       'schedule': function() { activateTab('schedule'); },
+      'resident': function() { activateTab('resident'); if (window.qsLoadResidentSchedule) window.qsLoadResidentSchedule(); },
       'shortcover': function() { activateTab('shortcover'); if (window.qsLoadShortCover) window.qsLoadShortCover(); },
       'fairness': function() { activateTab('fairness'); if (window.qsLoadFairness) window.qsLoadFairness(); },
       'credentials': function() { activateTab('credentials'); if (window.qsLoadCredentials) window.qsLoadCredentials(); },
@@ -31762,7 +32020,7 @@ window.qsNpOfferSend = function (btn) {
       document.querySelectorAll('.tab-panel').forEach(function (panel) {
         panel.classList.toggle('active', panel.id === 'tab-' + tabId);
       });
-      var titles = { schedule: 'Schedule', shortcover: 'Short cover', requests: 'Shift requests', messages: 'Messages', ask: 'Ask Q-Scheduler', academic: 'Academic', dash: 'Dashboard', settings: 'Settings', bulk: 'Bulk Actions', link: 'Sharable Links', billing: 'Billing', help: 'Help & How-to' };
+      var titles = { schedule: 'Schedule', resident: 'Resident schedule', shortcover: 'Short cover', requests: 'Shift requests', messages: 'Messages', ask: 'Ask Q-Scheduler', academic: 'Academic', dash: 'Dashboard', settings: 'Settings', bulk: 'Bulk Actions', link: 'Sharable Links', billing: 'Billing', help: 'Help & How-to' };
       // Ask tab (Deepika, 2026-11-19 — issues K + N3): these run on
       // EVERY Ask-tab open, so they must NOT live inside the
       // `if (subtabId)` block below — the Ask tab has no subtab, so
