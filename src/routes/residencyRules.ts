@@ -110,7 +110,7 @@ interface ResidentPlan {
   userId: string;
   name: string;
   startPgy: string;
-  clinicGroup: { id: string; name: string } | null;
+  clinicGroup: { id: string; name: string; cadenceWeeks: number | null } | null;
   years: {
     academicYear: number;
     pgy: string;
@@ -272,6 +272,10 @@ async function buildPreview(
   ok: boolean;
   failures: string[];
   plans: ResidentPlan[];
+  /** Every resident in the run with their clinic group, including
+   * residents whose year could not be built — the Preview summary
+   * by group names ungrouped residents too (Deepika, 2026-12-26). */
+  allResidents: { userId: string; name: string; startPgy: string; clinicGroup: ResidentPlan['clinicGroup']; yearsBuiltFor: number[] }[];
   notices: NoticeItem[];
   warnings: string[];
   residents: any[];
@@ -285,7 +289,7 @@ async function buildPreview(
   const warnings: string[] = [];
   const residents = await companyResidents(companyId);
   const residentCounts = countResidentsByPgy(residents);
-  const empty = { ok: false, failures, plans: [] as ResidentPlan[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[] };
+  const empty = { ok: false, failures, plans: [] as ResidentPlan[], allResidents: [] as { userId: string; name: string; startPgy: string; clinicGroup: ResidentPlan['clinicGroup']; yearsBuiltFor: number[] }[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[] };
   if (!residents.length) {
     failures.push('No residents with a PGY-1, PGY-2 or PGY-3 job role were found — add residents with PGY job roles first.');
     return empty;
@@ -460,7 +464,7 @@ async function buildPreview(
     if (!p) {
       p = {
         userId: uid, name: String(r.name), startPgy: pgyOfJobRole(r.jobRoleName)!,
-        clinicGroup: (() => { const g = groupOf(uid); return g ? { id: g.id, name: g.name } : null; })(),
+        clinicGroup: (() => { const g = groupOf(uid); return g ? { id: g.id, name: g.name, cadenceWeeks: g.cadenceWeeks ?? null } : null; })(),
         years: [], totalCounts: {},
       };
       planByResident.set(uid, p);
@@ -779,7 +783,7 @@ async function buildPreview(
   if (!plans.some((p) => p.years.length)) {
     // Nothing could be built at all — the run failed, not just
     // flagged. The notices already name what was not possible.
-    return { ok: false, failures: failures.length ? failures : ['Nothing could be built — see the notices for what was not possible.'], plans: [], notices, warnings, residents, residentCounts, yearsBuilt: [], yearsSkipped };
+    return { ok: false, failures: failures.length ? failures : ['Nothing could be built — see the notices for what was not possible.'], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: [], yearsSkipped };
   }
   // The 3-year picture (Deepika, 2026-12-10 — the three yearly
   // schedules together): caps (ICU 6 months, night float 4 months
@@ -822,7 +826,7 @@ async function buildPreview(
   dedupeNotices();
   const finalYearsBuilt = [...new Set(plans.flatMap((p) => p.years.map((y) => y.academicYear)))].sort();
   const keptPlans = plans.filter((p) => p.years.length);
-  return { ok: true, failures: [], plans: keptPlans, notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped };
+  return { ok: true, failures: [], plans: keptPlans, allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped };
 }
 
 /** Place clinic for an ungrouped resident from a spec (dates + weeks).
@@ -1151,6 +1155,7 @@ function previewResponse(result: Awaited<ReturnType<typeof buildPreview>>) {
     yearsBuilt: result.yearsBuilt,
     yearsSkipped: result.yearsSkipped,
     residentsBuilt: result.plans.length,
+    allResidents: result.allResidents,
     residentCounts: result.residentCounts,
     notices: result.notices,
     // Maximum-above-ACGME-maximum notifications ride along with the

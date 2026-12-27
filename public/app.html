@@ -2758,6 +2758,36 @@
           #tab-schedule .sched-toolbar #sched-block-make { flex: 1 1 100%; padding: 11px; }
           #tab-schedule .sched-control-box .date-nav { margin: 0; }
           #tab-schedule .sched-control-box #sched-today { background: var(--accent); color: #fff; border-color: var(--accent); }
+        }
+        /* Readable residency preview (Deepika, 2026-12-26, approved
+           mock): one light card per resident, dark text, teal pill,
+           week chips — never dark text on the teal button. */
+        .rd-prev-heading { font-weight: 700; font-size: 1rem; margin: 0 0 10px; color: var(--text); }
+        .rd-prev-pgy { font-weight: 700; font-size: 0.95rem; margin: 14px 0 8px; color: var(--text); }
+        .rd-prev-names { margin: 4px 0 2px; font-size: 0.92rem; }
+        .rd-prev-totals { margin: 0 0 8px; font-size: 0.9rem; color: var(--dim); }
+        .rd-prev-none { margin: 0 0 10px; font-size: 0.92rem; color: var(--dim); }
+        .rd-prev-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px; margin-bottom: 10px; color: var(--text); box-sizing: border-box; max-width: 100%; overflow-wrap: break-word; }
+        .rd-prev-top { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; align-items: center; }
+        .rd-prev-name { font-weight: 700; font-size: 1rem; }
+        .rd-prev-pill { background: #0e7c86; color: #fff; border-radius: 999px; padding: 2px 10px; font-weight: 600; font-size: 0.85rem; white-space: nowrap; }
+        .rd-prev-meta { color: var(--dim); margin: 4px 0 8px; font-size: 0.9rem; }
+        .rd-prev-counts { margin: 0 0 8px; font-size: 0.92rem; }
+        .rd-prev-rot { margin: 10px 0 4px; font-weight: 600; font-size: 0.92rem; }
+        .rd-prev-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+        .rd-prev-chip { border: 1px solid var(--border); border-radius: 8px; padding: 3px 8px; font-size: 0.88rem; background: var(--bg); color: var(--text); }
+        .rd-prev-locked { color: #0e7c86; margin-top: 8px; font-size: 0.9rem; }
+        html[data-theme="dark"] .rd-prev-locked { color: #5ec8d3; }
+        .rd-prev-note { margin-top: 8px; font-size: 0.9rem; color: #92400e; }
+        html[data-theme="dark"] .rd-prev-note { color: #fbbf24; }
+        .rd-prev-fill { margin-top: 8px; font-size: 0.88rem; color: var(--dim); }
+        .rd-msg-ok { color: #166534; }
+        html[data-theme="dark"] .rd-msg-ok { color: #4ade80; }
+        .rd-msg-err { color: #991b1b; }
+        html[data-theme="dark"] .rd-msg-err { color: #f87171; }
+        .rd-msg-warn { color: #92400e; }
+        html[data-theme="dark"] .rd-msg-warn { color: #fbbf24; }
+        @media (max-width: 700px) {
           /* Filter bar phone fix (Deepika, 2026-11-18): View options sits
              IN the top row with Undo/Redo/Today — the wrap is pushed left
              with margin-right:auto, the rest stays right. Undo/Redo are
@@ -3062,7 +3092,7 @@
             </div>
             <div id="rd-af-msg" style="margin-top:0.5rem;font-size:0.92rem"></div>
             <div id="rd-notices" style="margin-top:0.6rem"></div>
-            <div id="rd-af-preview" style="margin-top:0.6rem"></div>
+            <div id="rd-af-preview-box" style="margin-top:0.6rem"></div>
             <div id="rd-af-drafts" style="margin-top:0.6rem;font-size:0.9rem;color:var(--dim)"></div>
           </div>
         </div>
@@ -3601,17 +3631,193 @@
         });
         var plainTa = $('rd-plain');
         if (plainTa) plainTa.addEventListener('input', checkConflictsLive);
+        // Readable preview (Deepika, 2026-12-26, approved mock v2):
+        // heading naming the run, one light card per resident-year,
+        // teal pill, muted context line, week-range chips. The old
+        // preview wrote into the Preview BUTTON itself (button and
+        // container shared id rd-af-preview) — dark text on teal.
+        var RD_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+        function rdParts(iso) {
+          var p = String(iso || '').split('-');
+          return { y: Number(p[0]), m: Number(p[1]), d: Number(p[2]) };
+        }
+        function rdPlainDate(iso) {
+          var p = rdParts(iso);
+          return RD_MONTHS[p.m - 1] + ' ' + p.d + ', ' + p.y;
+        }
+        function rdRange(startIso, endIso) {
+          var a = rdParts(startIso), b = rdParts(endIso);
+          if (a.y !== b.y) return RD_MONTHS[a.m - 1] + ' ' + a.d + ', ' + a.y + '–' + RD_MONTHS[b.m - 1] + ' ' + b.d + ', ' + b.y;
+          if (a.m !== b.m) return RD_MONTHS[a.m - 1] + ' ' + a.d + '–' + RD_MONTHS[b.m - 1] + ' ' + b.d;
+          return RD_MONTHS[a.m - 1] + ' ' + a.d + '–' + b.d;
+        }
+        // Summary by group, organized by PGY level for the selected
+        // year(s) (Deepika, 2026-12-26): group name, resident names
+        // under it, count + cadence, clinic week chips, pill with
+        // clinic weeks each as generated. No per-resident cards.
+        function rdClinicBlocks(y) {
+          return (y.blocks || []).filter(function (b) { return b.source === 'clinic' || /clinic/i.test(b.rotation || ''); });
+        }
+        function rdOrdinal(n) {
+          var sfx = (n % 100 >= 11 && n % 100 <= 13) ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10] || 'th');
+          return n + sfx;
+        }
+        function renderPreviewSummary(d, body) {
+          var years = (d.yearsBuilt && d.yearsBuilt.length) ? d.yearsBuilt.slice().sort() : (body.years || []);
+          var heading = 'Preview — Year' + (years.length > 1 ? 's ' : ' ') + years.join(', ') + ', ' +
+            (body.mode === 'blocks' ? 'Filling the blocks' : 'Filling rotations' +
+              ((body.rotations && body.rotations.length) ? ': ' + body.rotations.join(', ') : ''));
+          var html = '<p class="rd-prev-heading">' + esc(heading) + '</p>';
+          // Flatten resident-years for the years in this run.
+          var rows = [];
+          (d.residents || []).forEach(function (res) {
+            (res.years || []).forEach(function (y) {
+              if (years.indexOf(y.academicYear) >= 0) rows.push({ res: res, y: y });
+            });
+          });
+          years.forEach(function (yr) {
+            var yearRows = rows.filter(function (r) { return r.y.academicYear === yr; });
+            var pgyOfYear = function (startPgy, yr) {
+              return 'PGY-' + Math.min(3, Number(String(startPgy).slice(-1)) + yr - 1);
+            };
+            var unbuilt = (d.allResidents || []).filter(function (a) {
+              return (a.yearsBuiltFor || []).indexOf(yr) < 0;
+            });
+            var pgys = ['PGY-1', 'PGY-2', 'PGY-3'].filter(function (p) {
+              return yearRows.some(function (r) { return r.y.pgy === p; }) ||
+                unbuilt.some(function (a) { return pgyOfYear(a.startPgy, yr) === p; });
+            });
+            pgys.forEach(function (pgy) {
+              var pgyRows = yearRows.filter(function (r) { return r.y.pgy === pgy; });
+              html += '<p class="rd-prev-pgy">' + esc((years.length > 1 ? 'Year ' + yr + ' · ' : '') + pgy) + '</p>';
+              // Per-PGY totals across residents (blocks mode, and any
+              // non-clinic rotations filled in rotations mode).
+              var totals = {};
+              pgyRows.forEach(function (r) {
+                Object.entries(r.y.counts || {}).forEach(function (kv) {
+                  if (kv[1] > 0) totals[kv[0]] = (totals[kv[0]] || 0) + kv[1];
+                });
+              });
+              var totalEntries = Object.entries(totals);
+              var showTotals = body.mode === 'blocks' || totalEntries.some(function (kv) { return !/clinic/i.test(kv[0]); });
+              if (showTotals && totalEntries.length) {
+                html += '<p class="rd-prev-totals">' + esc(pgy + ' totals across ' + pgyRows.length + ' resident' +
+                  (pgyRows.length === 1 ? '' : 's') + ': ' +
+                  totalEntries.map(function (kv) { return kv[0] + ' ' + kv[1] + 'w'; }).join(', ') + '.') + '</p>';
+              }
+              // Group cards.
+              var groups = [], gIndex = {};
+              var ungrouped = [];
+              pgyRows.forEach(function (r) {
+                var g = r.res.clinicGroup;
+                if (g && g.id) {
+                  if (!(g.id in gIndex)) { gIndex[g.id] = groups.length; groups.push({ group: g, rows: [] }); }
+                  groups[gIndex[g.id]].rows.push(r);
+                } else ungrouped.push(r);
+              });
+              if (!groups.length && !unbuilt.some(function (a) {
+                return pgyOfYear(a.startPgy, yr) === pgy && a.clinicGroup;
+              })) {
+                html += '<p class="rd-prev-none">No clinic groups for ' + esc(pgy) + ' in this run.</p>';
+              }
+              var groupCard = function (title, grows, cadenceWeeks, unbuiltNames) {
+                var perResident = grows.map(function (r) {
+                  return rdClinicBlocks(r.y).reduce(function (s, b) { return s + (b.weeks || 0); }, 0);
+                });
+                var lo = perResident.length ? Math.min.apply(null, perResident) : 0, hi = perResident.length ? Math.max.apply(null, perResident) : 0;
+                var pill = hi === 0 ? 'No clinic weeks'
+                  : 'Clinic ' + (lo === hi ? hi : lo + '–' + hi) + ' week' + (hi === 1 ? '' : 's') + ' each';
+                var meta = [(grows.length || (unbuiltNames || []).length) + ' resident' + ((grows.length || (unbuiltNames || []).length) === 1 ? '' : 's'), pgy];
+                if (cadenceWeeks) meta.push('every ' + rdOrdinal(cadenceWeeks) + ' week');
+                meta.push('Year ' + yr + ' from ' + rdPlainDate(grows.length ? grows[0].y.startDate : body.startDate));
+                var seen = {}, chips = [];
+                grows.forEach(function (r) {
+                  rdClinicBlocks(r.y).forEach(function (b) {
+                    var k = b.startDate + '|' + b.endDate;
+                    if (!seen[k]) { seen[k] = true; chips.push(b); }
+                  });
+                });
+                chips.sort(function (a, b) { return String(a.startDate).localeCompare(String(b.startDate)); });
+                var chipsHtml = chips.length
+                  ? '<div class="rd-prev-chips">' + chips.map(function (b) {
+                      return '<span class="rd-prev-chip">' + esc(rdRange(b.startDate, b.endDate)) +
+                        (b.weeks > 1 ? ' · ' + b.weeks + 'w' : '') + '</span>';
+                    }).join('') + '</div>'
+                  : '';
+                var locked = grows.some(function (r) {
+                  return (r.y.blocks || []).some(function (b) { return b.source === 'rotation' || b.source === 'clinic'; });
+                }) ? '<div class="rd-prev-locked">Locked — blocks cannot overwrite these weeks.</div>' : '';
+                var unbuiltNote = (unbuiltNames && unbuiltNames.length)
+                  ? '<div class="rd-prev-note">Not built in this run: ' + esc(unbuiltNames.join(' · ')) + ' — see the notices above.</div>' : '';
+                var allNames = grows.map(function (r) { return r.res.name; })
+                  .concat(grows.length ? [] : (unbuiltNames || []));
+                return '<div class="rd-prev-card">' +
+                  '<div class="rd-prev-top"><span class="rd-prev-name">' + esc(title) + '</span>' +
+                  '<span class="rd-prev-pill">' + esc(pill) + '</span></div>' +
+                  '<div class="rd-prev-names">' + esc(allNames.join(' · ')) + '</div>' +
+                  '<div class="rd-prev-meta">' + esc(meta.join(' · ')) + '</div>' +
+                  chipsHtml + locked + (grows.length ? unbuiltNote : '') + '</div>';
+              };
+              var unbuiltHere = unbuilt.filter(function (a) { return pgyOfYear(a.startPgy, yr) === pgy; });
+              groups.forEach(function (g) {
+                var unbuiltNames = unbuiltHere.filter(function (a) {
+                  return a.clinicGroup && String(a.clinicGroup.id) === String(g.group.id);
+                }).map(function (a) { return a.name; });
+                html += groupCard(g.group.name, g.rows, g.group.cadenceWeeks, unbuiltNames);
+              });
+              // Groups whose members could not be built at all still show.
+              var shownGroupIds = {};
+              groups.forEach(function (g) { shownGroupIds[String(g.group.id)] = true; });
+              var unbuiltGroups = [], ugIndex = {};
+              unbuiltHere.forEach(function (a) {
+                if (a.clinicGroup && a.clinicGroup.id && !shownGroupIds[String(a.clinicGroup.id)]) {
+                  if (!(a.clinicGroup.id in ugIndex)) { ugIndex[a.clinicGroup.id] = unbuiltGroups.length; unbuiltGroups.push({ group: a.clinicGroup, names: [] }); }
+                  unbuiltGroups[ugIndex[a.clinicGroup.id]].names.push(a.name);
+                }
+              });
+              unbuiltGroups.forEach(function (g) { html += groupCard(g.group.name, [], g.group.cadenceWeeks, g.names); });
+              var ungroupedNames = unbuiltHere.filter(function (a) { return !a.clinicGroup; }).map(function (a) { return a.name; });
+              if (ungrouped.length || ungroupedNames.length) {
+                html += groupCard('Not in a clinic group', ungrouped, null, ungroupedNames);
+              }
+              // Exceptions and fill choices, aggregated (facts the old
+              // per-resident preview showed, without per-name cards).
+              var ovLines = [];
+              pgyRows.forEach(function (r) {
+                (r.y.overridesApplied || []).forEach(function (o) {
+                  ovLines.push(r.res.name + ': ' + o.rotation + ' ' + o.weeks + 'w (' + o.reason + ')');
+                });
+              });
+              if (ovLines.length) html += '<div class="rd-prev-note">⚑ Exceptions: ' + esc(ovLines.join('; ')) + '</div>';
+              var fillSeen = {}, fillLines = [];
+              pgyRows.forEach(function (r) {
+                (r.y.fill || []).forEach(function (f) {
+                  var k = f.rotation + '|' + f.final + '|' + f.reason;
+                  if (!fillSeen[k]) { fillSeen[k] = { f: f, n: 0 }; fillLines.push(fillSeen[k]); }
+                  fillSeen[k].n++;
+                });
+              });
+              if (fillLines.length) {
+                html += '<div class="rd-prev-fill">Fill: ' + esc(fillLines.map(function (x) {
+                  return x.f.rotation + ' ' + x.f.final + 'w for ' + x.n + ' resident' + (x.n === 1 ? '' : 's') + ' (' + x.f.reason + ')';
+                }).join('; ')) + '</div>';
+              }
+            });
+          });
+          return html;
+        }
         var previewBtn = $('rd-af-preview');
         if (previewBtn) previewBtn.addEventListener('click', function () {
-          var msg = $('rd-af-msg'); var prev = $('rd-af-preview'); var applyBtn = $('rd-af-apply');
+          var msg = $('rd-af-msg'); var prev = $('rd-af-preview-box'); var applyBtn = $('rd-af-apply');
           if (msg) msg.textContent = 'Building preview…';
           if (prev) prev.innerHTML = '';
           if (applyBtn) applyBtn.disabled = true;
           renderNotices([]);
-          api('/api/residency-rules/autofill/preview', { method: 'POST', body: JSON.stringify(autofillBody()) }).then(function (r) {
+          var body = autofillBody();
+          api('/api/residency-rules/autofill/preview', { method: 'POST', body: JSON.stringify(body) }).then(function (r) {
             if (!r.ok) {
               var fails = (r.data && r.data.failures) || [(r.data && r.data.error) || 'Autofill could not run.'];
-              if (msg) { msg.innerHTML = '<strong style="color:#991b1b">No draft was written — a hard rule would break:</strong><br>• ' + fails.map(esc).join('<br>• '); }
+              if (msg) { msg.innerHTML = '<strong class="rd-msg-err">No draft was written — a hard rule would break:</strong><br>• ' + fails.map(esc).join('<br>• '); }
               renderNotices((r.data && r.data.notices) || []);
               return;
             }
@@ -3621,30 +3827,14 @@
                 ' (PGY-1 ×' + (d.residentCounts['PGY-1'] || 0) + ', PGY-2 ×' + (d.residentCounts['PGY-2'] || 0) + ', PGY-3 ×' + (d.residentCounts['PGY-3'] || 0) + ').'
               : '';
             if (msg) {
-              msg.innerHTML = '<strong style="color:#166534">Preview is valid.</strong> ' + esc(countsLine) + ' Check below, then Fill and draft.' +
-                ((d.ignoredConflicts && d.ignoredConflicts.length) ? '<br><span style="color:#991b1b">⚠ ' + d.ignoredConflicts.length + ' conflicting rule(s) are flagged inactive and were ignored by this autofill.</span>' : '') +
-                ((d.warnings && d.warnings.length) ? '<br><span style="color:#92400e">⚠ ' + d.warnings.map(esc).join('<br>⚠ ') + '</span>' : '') +
-                ((d.yearsSkipped && d.yearsSkipped.length) ? '<br><span style="color:#991b1b">⚠ ' + d.yearsSkipped.map(function (y) { return esc(y.reason); }).join(' ') + '</span>' : '');
+              msg.innerHTML = '<strong class="rd-msg-ok">Preview is valid.</strong> ' + esc(countsLine) + ' Check below, then Fill and draft.' +
+                ((d.ignoredConflicts && d.ignoredConflicts.length) ? '<br><span class="rd-msg-err">⚠ ' + d.ignoredConflicts.length + ' conflicting rule(s) are flagged inactive and were ignored by this autofill.</span>' : '') +
+                ((d.warnings && d.warnings.length) ? '<br><span class="rd-msg-warn">⚠ ' + d.warnings.map(esc).join('<br>⚠ ') + '</span>' : '') +
+                ((d.yearsSkipped && d.yearsSkipped.length) ? '<br><span class="rd-msg-err">⚠ ' + d.yearsSkipped.map(function (y) { return esc(y.reason); }).join(' ') + '</span>' : '');
             }
             renderNotices(d.notices || []);
             if (applyBtn) applyBtn.disabled = false;
-            if (prev) {
-              prev.innerHTML = d.residents.map(function (res) {
-                return res.years.map(function (y) {
-                  var counts = Object.entries(y.counts).filter(function (kv) { return kv[1] > 0; }).map(function (kv) { return kv[0] + ' ' + kv[1] + 'w'; }).join(', ');
-                  var srcNote = (y.blocks || []).some(function (b) { return b.source === 'rotation' || b.source === 'clinic'; })
-                    ? ' <span style="color:#1d4ed8">(weeks filled by rotations stay locked — blocks cannot overwrite them)</span>' : '';
-                  var clinicLine = (y.clinicWeeks || []).length
-                    ? ' <span style="color:#166534">Clinic (separate pass): ' + y.clinicWeeks.map(function (c) { return c.startDate + '–' + c.endDate + ' (' + c.weeks + 'w)'; }).join(', ') + '</span>' : '';
-                  var grp = res.clinicGroup ? ' <span style="color:#1d4ed8">👥 Clinic group: ' + esc(res.clinicGroup.name) + '</span>' : '';
-                  var ov = (y.overridesApplied || []).length
-                    ? ' <span style="color:#92400e">⚑ Exception: ' + y.overridesApplied.map(function (o) { return o.rotation + ' ' + o.weeks + 'w (' + esc(o.reason) + ')'; }).join('; ') + '</span>' : '';
-                  var fillLine = (y.fill || []).length
-                    ? '<br><span style="color:var(--dim);font-size:0.85rem">Fill: ' + y.fill.map(function (f) { return f.rotation + ' ' + f.final + 'w (' + esc(f.reason) + ')'; }).join('; ') + '</span>' : '';
-                  return '<p style="margin:0.3rem 0;font-size:0.9rem"><strong>' + esc(res.name) + '</strong>' + grp + ' — Year ' + y.academicYear + ' (' + esc(y.pgy) + ', from ' + esc(y.startDate) + '): ' + esc(counts) + ' — total 52 weeks.' + clinicLine + ov + srcNote + fillLine + '</p>';
-                }).join('');
-              }).join('');
-            }
+            if (prev) prev.innerHTML = renderPreviewSummary(d, body);
           }).catch(function () { if (msg) msg.textContent = 'Autofill preview failed — try again.'; });
         });
         var applyBtn = $('rd-af-apply');
@@ -3653,11 +3843,11 @@
           api('/api/residency-rules/autofill/apply', { method: 'POST', body: JSON.stringify(autofillBody()) }).then(function (r) {
             if (!r.ok) {
               var fails = (r.data && r.data.failures) || [(r.data && r.data.error) || 'Autofill could not run.'];
-              if (msg) msg.innerHTML = '<strong style="color:#991b1b">No draft was written:</strong><br>• ' + fails.map(esc).join('<br>• ');
+              if (msg) msg.innerHTML = '<strong class="rd-msg-err">No draft was written:</strong><br>• ' + fails.map(esc).join('<br>• ');
               renderNotices((r.data && r.data.notices) || []);
               return;
             }
-            if (msg) msg.innerHTML = '<strong style="color:#166534">Draft saved: ' + r.data.blocks + ' blocks for ' + r.data.residents + ' residents in Year' + (r.data.yearsBuilt.length > 1 ? 's ' : ' ') + r.data.yearsBuilt.join(', ') + '. Draft only — nothing published. The other years are untouched.</strong>';
+            if (msg) msg.innerHTML = '<strong class="rd-msg-ok">Draft saved: ' + r.data.blocks + ' blocks for ' + r.data.residents + ' residents in Year' + (r.data.yearsBuilt.length > 1 ? 's ' : ' ') + r.data.yearsBuilt.join(', ') + '. Draft only — nothing published. The other years are untouched.</strong>';
             renderNotices(r.data.notices || []);
             applyBtn.disabled = true;
             renderDrafts();
