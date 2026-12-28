@@ -220,8 +220,16 @@ export function validateMinMaxRanges(
       if (min > 0 || max < 52) anySet = true;
     }
     if (!anySet) continue; // nothing set for this year — nothing to flag
-    if (minSum > 52) push(pgy, `${pgy}: minimums add up to ${minSum} weeks — more than 52, so the year cannot be built. Lower a minimum.`);
-    if (maxSum < 52) push(pgy, `${pgy}: maximums add up to ${maxSum} weeks — less than 52, so the year cannot be filled. Raise a maximum.`);
+    // Weeks-left accounting (Deepika, 2026-12-27): clinic weeks are
+    // already filled, so minimums/maximums are judged against the
+    // weeks LEFT after clinic — say the numbers plainly so her
+    // calculations are right.
+    const yearNo = pgy.slice(-1);
+    const left = 52 - clinicTaken;
+    const minOnly = minSum - clinicTaken;
+    const maxOnly = maxSum - clinicTaken;
+    if (minSum > 52) push(pgy, `Year ${yearNo} (${pgy}): minimums add up to ${minOnly} weeks, but only ${left} weeks are left after ${clinicTaken} clinic weeks (52 − ${clinicTaken} = ${left}) — the year cannot be built. Lower a minimum.`);
+    if (maxSum < 52) push(pgy, `Year ${yearNo} (${pgy}): maximums add up to ${maxOnly} weeks, but ${left} weeks are left after ${clinicTaken} clinic weeks (52 − ${clinicTaken} = ${left}) — raise a maximum so the weeks left can be filled.`);
     // ACGME caps, per year: only a MINIMUM that alone would break
     // the cap blocks (a maximum above the cap is a warning — see
     // validateMinMaxWarnings — because autofill can fill under it).

@@ -391,9 +391,33 @@ async function buildPreview(
   }
   const neededPgys = new Set<string>();
   for (const y of yearsToBuild) for (const r of residents) neededPgys.add(yearPgyOf(r, y));
+  // Empty year/PGY never blocks drafting (Deepika, 2026-12-27: "if i
+  // dont choose for pgy2 i cant draft the schedule"). A PGY with no
+  // min/max set is simply skipped in Filling the blocks — its
+  // residents get nothing this run, with a plain notice — while the
+  // chosen years draft normally.
+  const pgyHasValues = (pgy: string): boolean => {
+    for (const [rot, cell] of Object.entries(rules.weeks[pgy] || {})) {
+      if (!selected.has(rot.toLowerCase())) continue;
+      const r = asRange(cell);
+      if (r.min > 0 || r.max < 52) return true;
+    }
+    return false;
+  };
+  const emptyPgys = new Set<string>();
   if (opts.mode === 'blocks') {
+    for (const pgy of neededPgys) if (!pgyHasValues(pgy)) emptyPgys.add(pgy);
+    for (const pgy of [...emptyPgys].sort()) {
+      notices.push({
+        kind: 'year-skipped', year: yearsToBuild[0],
+        message: `${pgy} has no min or max set, so nothing was drafted for ${pgy} — set its minimums in Year ${pgy.slice(-1)} when you are ready. The other years draft normally.`,
+      });
+    }
+    if (emptyPgys.size === neededPgys.size) {
+      failures.push('No min or max is set for any year — set a year\'s minimums first (Year 1, Year 2 or Year 3 in the rules box).');
+    }
     for (const re of validateMinMaxRanges(rules.weeks, clinicPerPgy)) {
-      if (re.pgy === null || neededPgys.has(re.pgy)) failures.push(re.message);
+      if (re.pgy === null || (neededPgys.has(re.pgy) && !emptyPgys.has(re.pgy))) failures.push(re.message);
     }
   }
   // A maximum above an ACGME maximum is a notification, not a block
@@ -401,20 +425,6 @@ async function buildPreview(
   // ride along with the preview so she sees them right away.
   for (const w of validateMinMaxWarnings(rules.weeks)) {
     if (w.pgy === null || neededPgys.has(w.pgy)) warnings.push(w.message);
-  }
-  if (opts.mode === 'blocks') {
-    const hasExplicitValue = (pgy: string): boolean => {
-      const year = rules.weeks[pgy] || {};
-      for (const [rot, cell] of Object.entries(year)) {
-        if (!selected.has(rot.toLowerCase())) continue;
-        const r = asRange(cell);
-        if (r.min > 0 || r.max < 52) return true;
-      }
-      return false;
-    };
-    for (const pgy of neededPgys) {
-      if (!hasExplicitValue(pgy)) failures.push(`${pgy} has no min or max set in the rules box — set its minimums first.`);
-    }
   }
   if (failures.length) return { ...empty, yearsSkipped, notices };
 
@@ -629,6 +639,7 @@ async function buildPreview(
         continue;
       }
 
+      if (emptyPgys.has(pgy)) continue; // no min/max chosen — nothing drafted for this PGY
       // Filling the blocks: the min/max rules fill the blocks. Weeks
       // already filled by Filling rotations are LOCKED — blocks skip
       // them entirely and never overwrite them.
@@ -641,10 +652,12 @@ async function buildPreview(
       // Clinic is its own pass, filled first; group members share one
       // cadence count. Clinic has NO min/max — its weeks come only
       // from the group's cadence.
-      let clinicFixed: number | undefined;
+      // No clinic group = no clinic weeks (clinic comes only from a
+      // group's cadence) — never spread clinic to fill the year.
+      let clinicFixed: number | undefined = myGroup ? undefined : 0;
       let clinicMin = 0;
-      let clinicMax = 52 - locked.total;
-      let clinicPositions: number[] | null = null;
+      let clinicMax = myGroup ? 52 - locked.total : 0;
+      let clinicPositions: number[] | null = myGroup ? null : [];
       let futureClinicMin = 0;
       if (myGroup) {
         if (!knownShiftTypes.has(clinicName.toLowerCase()) && !shiftTypeNames.some((n) => isClinicRotation(n))) {
@@ -875,6 +888,18 @@ async function clinicPerPgy(companyId: string): Promise<Record<string, number>> 
   return out;
 }
 
+/** Weeks left per PGY after clinic (Deepika, 2026-12-27): 52 −
+ * clinic cadence weeks = weeks left for Filling the blocks. */
+async function weeksLeftPerPgy(companyId: string): Promise<Record<string, { clinic: number; left: number }>> {
+  const clinic = await clinicPerPgy(companyId);
+  const out: Record<string, { clinic: number; left: number }> = {};
+  for (const pgy of PGYS) {
+    const c = Math.max(0, Math.floor(Number(clinic[pgy]) || 0));
+    out[pgy] = { clinic: c, left: 52 - c };
+  }
+  return out;
+}
+
 async function loadStoredNotices(companyId: string, academicYear?: number): Promise<{ academicYear: number; items: NoticeItem[] }[]> {
   const { rows } = await query(
     `SELECT academic_year AS "academicYear", items_json AS items
@@ -910,6 +935,7 @@ router.get('/', requireRole('owner', 'scheduler'), async (req: Request, res: Res
       rangeErrors: validateMinMaxRanges(rules.weeks, await clinicPerPgy(companyId)).map((r) => r.message),
       // Maximum-above-ACGME-maximum notifications (do not block).
       rangeWarnings: validateMinMaxWarnings(rules.weeks).map((r) => r.message),
+      weeksLeft: await weeksLeftPerPgy(companyId),
       weeks: rules.weeks,
       // Block length per rotation (1, 2 or 4 weeks per block). Clinic
       // has NO min/max and NO block length here: clinic weeks come
@@ -1097,6 +1123,7 @@ router.post('/check-conflicts', requireRole('owner', 'scheduler'), async (req: R
       weeksErrors,
       rangeErrors: validateMinMaxRanges(weeks, await clinicPerPgy(companyId)).map((r) => r.message),
       rangeWarnings: validateMinMaxWarnings(weeks).map((r) => r.message),
+      weeksLeft: await weeksLeftPerPgy(companyId),
       groupWarnings: clinicGroupWarnings(clinicGroups, residents),
       residentCounts: countResidentsByPgy(residents),
     });
@@ -1233,6 +1260,11 @@ router.post('/autofill/apply', requireRole('owner', 'scheduler'), async (req: Re
       for (const p of result.plans) {
         for (const y of p.years) {
           for (const b of y.blocks) {
+            // Blocks apply: locked rotation/clinic weeks are already
+            // stored as drafts — re-inserting them duplicated clinic
+            // rows on every blocks fill. Only new block/clinic-shortfall
+            // blocks are written.
+            if (mode === 'blocks' && b.source === 'rotation') continue;
             await tx.query(
               `INSERT INTO residency_draft_blocks
                (company_id, user_id, rotation_name, pgy, start_date, end_date, weeks, academic_year, source, status)

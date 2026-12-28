@@ -2907,8 +2907,6 @@
             </label>
           </div>
           <button type="button" id="sched-block-make" class="btn-secondary" style="display:none" title="Make the schedule right here: select blocks and assign team members or shifts">✏️ Make schedule</button>
-          <!-- Residency rules box (Deepika, 2026-12-10): "Make resident schedule" opens the rules box + autofill. Owner/scheduler/admin only, residency companies only — the server enforces both; the button is hidden otherwise. -->
-          <button type="button" id="sched-block-residency" class="btn-secondary" style="display:none" title="Make the resident schedule: rules box and AI autofill for the residency program">🏥 Make resident schedule</button>
           <button type="button" id="sched-upload-btn" class="btn-secondary" title="Add many shifts at once from a spreadsheet or a PDF rota — you check every row before anything is saved">⬆ Upload schedule</button>
           <!-- Publish moved into Bulk Actions (Deepika, 2026-11-10: one publish button — "I will use the publish button in bulk action"). The publish-status strip that used to sit below was removed at her request 2026-11-25. -->
         </div>
@@ -3141,7 +3139,7 @@
             var plain = $('rd-plain');
             if (!plain) return;
             api('/api/residency-rules/check-conflicts', { method: 'POST', body: JSON.stringify({ plainRules: plain.value, weeks: gatherWeeks(), blockLengths: gatherBlockLengths(), selectedRotations: gatherSelectedRotations() }) }).then(function (r) {
-              if (r.ok) { renderConflicts(r.data.conflicts || []); renderRangeErrors(r.data.rangeErrors || [], r.data.rangeWarnings || []); }
+              if (r.ok) { if (r.data.weeksLeft) data.weeksLeft = r.data.weeksLeft; renderConflicts(r.data.conflicts || []); renderRangeErrors(r.data.rangeErrors || [], r.data.rangeWarnings || []); }
             }).catch(function () {});
           }, 500);
         }
@@ -3207,8 +3205,16 @@
           if (!box) return;
           var selected = gatherSelectedRotations();
           var isRot = mode() === 'rotations';
+          // Preserve unsaved fill ticks across re-renders (Deepika,
+          // 2026-12-27: changing a rotation reset everything).
+          var prevTicks = {};
+          var hadTicks = false;
+          document.querySelectorAll('input[data-rd-fill-rot]').forEach(function (c) {
+            prevTicks[c.getAttribute('data-rd-fill-rot')] = c.checked; hadTicks = true;
+          });
           box.innerHTML = (data.shiftTypes || []).filter(function (n) { return selected.indexOf(n) >= 0; }).map(function (name) {
-            return '<label style="display:inline-flex;gap:0.35rem;align-items:center;font-size:0.92rem;margin-right:0.9rem"><input type="checkbox" data-rd-fill-rot="' + esc(name) + '"' + (isRot ? ' checked' : '') + (isRot ? '' : ' disabled') + '> ' + esc(name) + '</label>';
+            var on = hadTicks ? !!prevTicks[name] : isRot;
+            return '<label style="display:inline-flex;gap:0.35rem;align-items:center;font-size:0.92rem;margin-right:0.9rem"><input type="checkbox" data-rd-fill-rot="' + esc(name) + '"' + (on ? ' checked' : '') + (isRot ? '' : ' disabled') + '> ' + esc(name) + '</label>';
           }).join('') || '<p class="muted" style="margin:0">' + (selected.length ? 'No rotations picked above — tick the rotations in section 5 first.' : 'No rotations picked yet — tick the rotations in section 5 first.') + '</p>';
           var note = $('rd-fill-rotations');
           if (note && !isRot) {
@@ -3228,38 +3234,58 @@
           if (typeof cell === 'number') return which === 'min' ? cell : '';
           return cell[which] == null ? '' : cell[which];
         }
+        function snapshotWeeksEdits() {
+          // Unsaved min/max + block-length edits survive re-renders
+          // (Deepika, 2026-12-27: removing a rotation reset the whole
+          // table). Only the removed rotation's row goes.
+          if (!document.querySelector('input[data-rd-rot]')) return;
+          var gathered = gatherWeeks();
+          data.weeks = data.weeks || {};
+          ['PGY-1', 'PGY-2', 'PGY-3'].forEach(function (p) {
+            data.weeks[p] = Object.assign({}, data.weeks[p] || {}, gathered[p] || {});
+          });
+          var bl = gatherBlockLengths();
+          data.blockLengths = Object.assign({}, data.blockLengths || {}, bl);
+        }
         function renderWeeks() {
           var wrap = $('rd-weeks-wrap');
           if (!wrap) return;
-          var pgys = ['PGY-1', 'PGY-2', 'PGY-3'];
+          snapshotWeeksEdits();
           var selected = gatherSelectedRotations();
-          // Clinic has NO min/max — its weeks come only from a group's
-          // cadence, so it never gets a row in this table.
           var rows = (data.shiftTypes || []).filter(function (name) { return selected.indexOf(name) >= 0 && name.toLowerCase() !== 'clinic'; });
           if (!rows.length) {
             wrap.innerHTML = '<p class="muted" style="margin:0">No rotations picked yet — tick the rotations above first. Only picked rotations appear here and are scheduled by autofill.</p>';
             updateTotals();
             return;
           }
-          var html = '<table style="width:100%;border-collapse:collapse;font-size:0.92rem"><thead><tr><th style="text-align:left;padding:6px;border-bottom:2px solid var(--border)">Rotation</th><th style="padding:6px;border-bottom:2px solid var(--border)">Block</th>' +
-            pgys.map(function (p) { return '<th style="padding:6px;border-bottom:2px solid var(--border)">' + p + ' min–max</th>'; }).join('') + '</tr></thead><tbody>';
-          rows.forEach(function (name) {
-            var bl = (data.blockLengths && data.blockLengths[name] != null) ? Number(data.blockLengths[name]) : 2;
-            html += '<tr><td style="padding:6px;border-bottom:1px solid var(--border)">' + esc(name) + '</td>' +
-              '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><select data-rd-bl="' + esc(name) + '" style="padding:0.3rem;border:1px solid var(--border);border-radius:6px">' +
-              [1, 2, 4].map(function (n) { return '<option value="' + n + '"' + (bl === n ? ' selected' : '') + '>' + n + 'w</option>'; }).join('') + '</select></td>' +
-              pgys.map(function (p) {
-                return '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap">' +
-                  '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="min" value="' + esc(cellVal(p, name, 'min')) + '" placeholder="min" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">–' +
-                  '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="max" value="' + esc(cellVal(p, name, 'max')) + '" placeholder="max" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center"></td>';
-              }).join('') + '</tr>';
+          // By year (Deepika, 2026-12-27: "it needs to be by year"):
+          // Year 1 / Year 2 / Year 3 tables, each with its weeks-left
+          // line — 52 minus clinic weeks already filled.
+          var html = '';
+          [1, 2, 3].forEach(function (yr) {
+            var p = 'PGY-' + yr;
+            var wl = (data.weeksLeft && data.weeksLeft[p]) || { clinic: 0, left: 52 };
+            html += '<div data-rd-year-table="' + yr + '" style="margin-top:1rem">' +
+              '<h4 style="margin:0 0 0.2rem">Year ' + yr + ' (' + p + ')</h4>' +
+              '<p data-rd-weeks-left="' + yr + '" style="margin:0 0 0.4rem;font-size:0.92rem;color:var(--dim)">52 weeks − ' + wl.clinic + ' clinic weeks = <strong>' + wl.left + ' weeks left</strong> to fill in Year ' + yr + '. Minimums and maximums below are judged against the ' + wl.left + ' weeks left.</p>' +
+              '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.92rem"><thead><tr><th style="text-align:left;padding:6px;border-bottom:2px solid var(--border)">Rotation</th><th style="padding:6px;border-bottom:2px solid var(--border)">Block</th>' +
+              '<th style="padding:6px;border-bottom:2px solid var(--border)">' + p + ' min–max</th></tr></thead><tbody>';
+            rows.forEach(function (name) {
+              var bl = (data.blockLengths && data.blockLengths[name] != null) ? Number(data.blockLengths[name]) : 2;
+              html += '<tr><td style="padding:6px;border-bottom:1px solid var(--border)">' + esc(name) + '</td>' +
+                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><select data-rd-bl="' + esc(name) + '" style="padding:0.3rem;border:1px solid var(--border);border-radius:6px">' +
+                [1, 2, 4].map(function (n) { return '<option value="' + n + '"' + (bl === n ? ' selected' : '') + '>' + n + 'w</option>'; }).join('') + '</select></td>' +
+                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap">' +
+                '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="min" value="' + esc(cellVal(p, name, 'min')) + '" placeholder="min" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">–' +
+                '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="max" value="' + esc(cellVal(p, name, 'max')) + '" placeholder="max" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center"></td></tr>';
+            });
+            html += '</tbody><tfoot>' +
+              '<tr><td style="padding:6px;font-weight:700">Minimums total (must be ≤ ' + wl.left + ' weeks left)</td><td></td>' +
+              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-min-' + p + '">0</td></tr>' +
+              '<tr><td style="padding:6px;font-weight:700">Maximums total (must be ≥ ' + wl.left + ' weeks left)</td><td></td>' +
+              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-max-' + p + '">0</td></tr>' +
+              '</tfoot></table></div></div>';
           });
-          html += '</tbody><tfoot>' +
-            '<tr><td style="padding:6px;font-weight:700">Minimums total (must be ≤ 52)</td><td></td>' +
-            pgys.map(function (p) { return '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-min-' + p + '">0</td>'; }).join('') + '</tr>' +
-            '<tr><td style="padding:6px;font-weight:700">Maximums total (must be ≥ 52)</td><td></td>' +
-            pgys.map(function (p) { return '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-max-' + p + '">0</td>'; }).join('') + '</tr>' +
-            '</tfoot></table>';
           wrap.innerHTML = html;
           wrap.querySelectorAll('input[data-rd-rot]').forEach(function (inp) {
             inp.addEventListener('input', updateTotals);
@@ -3271,10 +3297,11 @@
             var mn = 0, mx = 0;
             document.querySelectorAll('input[data-rd-pgy="' + p + '"][data-rd-which="min"]').forEach(function (inp) { mn += Number(inp.value) || 0; });
             document.querySelectorAll('input[data-rd-pgy="' + p + '"][data-rd-which="max"]').forEach(function (inp) { mx += Number(inp.value) || 0; });
+            var left = (data && data.weeksLeft && data.weeksLeft[p]) ? data.weeksLeft[p].left : 52;
             var cmin = $('rd-total-min-' + p);
-            if (cmin) { cmin.textContent = mn; cmin.style.color = mn > 52 ? '#991b1b' : ''; }
+            if (cmin) { cmin.textContent = mn; cmin.style.color = mn > left ? '#991b1b' : ''; }
             var cmax = $('rd-total-max-' + p);
-            if (cmax) { cmax.textContent = mx; cmax.style.color = (mx > 0 && mx < 52) ? '#991b1b' : ''; }
+            if (cmax) { cmax.textContent = mx; cmax.style.color = (mx > 0 && mx < left) ? '#991b1b' : ''; }
           });
         }
         function gatherWeeks() {
@@ -3508,7 +3535,11 @@
         }
         function openDlg() {
           var dlg = $('residency-dlg');
-          if (dlg) dlg.classList.remove('hidden');
+          // The dialog markup lives inside the main schedule tab;
+          // move it to <body> so it opens on the Resident schedule
+          // page too (Deepika, 2026-12-27: button did not open there).
+          if (dlg && dlg.parentElement !== document.body) document.body.appendChild(dlg);
+          if (dlg) { dlg.style.zIndex = '1200'; dlg.classList.remove('hidden'); }
           if (!loaded) load();
           else { renderStoredNotices(); renderDrafts(); }
         }
@@ -3516,9 +3547,9 @@
           var dlg = $('residency-dlg');
           if (dlg) dlg.classList.add('hidden');
         }
-        var openBtn = $('sched-block-residency');
-        if (openBtn) openBtn.addEventListener('click', openDlg);
-        // Resident schedule page opens the same rules box (2026-12-26).
+        // Resident schedule page opens the rules box (2026-12-26);
+        // the main-schedule button was removed (Deepika, 2026-12-27:
+        // residency entry only on the Resident schedule page).
         window.qsOpenResidencyDlg = openDlg;
         var closeBtn = $('rd-close');
         if (closeBtn) closeBtn.addEventListener('click', closeDlg);
@@ -3875,13 +3906,6 @@
             });
           });
         });
-        // Employees never see the button (server enforces too).
-        setTimeout(function () {
-          if (window.currentRole === 'employee') {
-            var b = $('sched-block-residency');
-            if (b) b.classList.add('hidden');
-          }
-        }, 1200);
       })();
       </script>
       <div id="sched-import-modal" class="modal-backdrop hidden">
@@ -8776,30 +8800,11 @@
             return sched.deptFilters.indexOf(memberDeptId(m.id)) !== -1;
           });
         }
-        // Residency "Make resident schedule" button (Deepika,
-        // 2026-12-10): Block view only, owner/scheduler only,
-        // residency companies only. The server enforces the same
-        // on every endpoint; this only hides the button.
-        var residencyBtnState = null; // null = unknown, true/false = known
-        function syncResidencyBtn() {
-          var btn = $('sched-block-residency');
-          if (!btn) return;
-          var show = sched.view === 'block'
-            && (window.currentRole === 'owner' || window.currentRole === 'scheduler')
-            && residencyBtnState === true;
-          btn.style.display = show ? '' : 'none';
-          if (residencyBtnState === null && (window.currentRole === 'owner' || window.currentRole === 'scheduler')) {
-            residencyBtnState = false; // fetch once; retry on next view change if it fails
-            api('/api/residency-rules').then(function (r) {
-              if (r.ok && r.data && r.data.residencyProgram) { residencyBtnState = true; syncResidencyBtn(); }
-            }).catch(function () { residencyBtnState = null; });
-          }
-        }
         function syncBlockSels() {
           var show = sched.view === 'block';
           var bo = $('sched-block-opts');
           if (bo) bo.style.display = show ? '' : 'none';
-          syncResidencyBtn();
+          
           var mw = $('sched-block-mode-wrap'), fw = $('sched-block-member-wrap');
           if (mw) mw.style.display = show ? 'flex' : 'none';
           if (fw) fw.style.display = (show && schedBlockMode === 'employee') ? 'flex' : 'none';
@@ -12713,6 +12718,11 @@ window.qsNpOfferSend = function (btn) {
           <button type="button" data-rsview="day" role="tab">Day</button>
           <button type="button" data-rsview="block" role="tab" class="active">Block view</button>
         </div>
+        <select id="rs-grouping" aria-label="Block grouping">
+          <option value="type">Block by shift type</option>
+          <option value="employee">Block by employee</option>
+        </select>
+        <select id="rs-shift-filter" aria-label="Shift type filter"><option value="">All shift types</option></select>
         <label id="rs-from-wrap" style="font-size:0.9rem;font-weight:600">From <input type="date" id="rs-from"></label>
         <label id="rs-to-wrap" style="font-size:0.9rem;font-weight:600">To <input type="date" id="rs-to"></label>
         <button type="button" id="rs-apply" class="btn-secondary">Apply</button>
@@ -31789,7 +31799,7 @@ window.qsNpOfferSend = function (btn) {
     // marked draft here only; published shifts show solid. Approve &
     // publish connects a year to the main schedule.
     (function () {
-      var rs = { view: 'block', data: null, from: '', to: '', dept: '' };
+      var rs = { view: 'block', data: null, from: '', to: '', dept: '', grouping: 'type', shift: '' };
       function dstr(d) { return d.toISOString().slice(0, 10); }
       function parse(s) { return new Date(s + 'T12:00:00Z'); }
       function addD(s, n) { var d = parse(s); d.setUTCDate(d.getUTCDate() + n); return dstr(d); }
@@ -31804,8 +31814,25 @@ window.qsNpOfferSend = function (btn) {
       }
       function types() {
         var all = (rs.data && rs.data.shiftTypes) || [];
+        if (rs.shift) all = all.filter(function (t) { return t.name === rs.shift; });
         if (!rs.dept) return all;
         return all.filter(function (t) { return !t.departmentIds || !t.departmentIds.length || t.departmentIds.indexOf(rs.dept) >= 0; });
+      }
+      // Block by employee (Deepika, 2026-12-27): rows are residents,
+      // cells their rotation that week/day, draft marked draft.
+      function employeeCell(userId, a, b) {
+        var pub = {}, draft = {};
+        ((rs.data && rs.data.published) || []).forEach(function (p) {
+          if (p.userId === userId && p.date >= a && p.date <= b && (!rs.shift || p.rotation === rs.shift)) pub[p.rotation] = 1;
+        });
+        ((rs.data && rs.data.drafts) || []).forEach(function (d) {
+          if (d.userId === userId && d.startDate <= b && d.endDate >= a && (!rs.shift || d.rotation === rs.shift) && !pub[d.rotation]) draft[d.rotation] = 1;
+        });
+        var html = '';
+        var pn = Object.keys(pub).sort(), dn = Object.keys(draft).sort();
+        if (pn.length) html += '<div class="rs-pub">' + pn.map(esc).join('<br>') + '</div>';
+        if (dn.length) html += '<div class="rs-draft">' + dn.map(esc).join('<br>') + '<br><span class="rs-tag">draft</span></div>';
+        return html || '<span class="rs-empty">—</span>';
       }
       function residentDeptOk(userId) {
         if (!rs.dept) return true;
@@ -31831,6 +31858,14 @@ window.qsNpOfferSend = function (btn) {
       function grid(cols) { // cols: [{label, a, b}]
         var html = '<div class="rs-wrap"><table class="rs-grid"><tr><th></th>' +
           cols.map(function (c) { return '<th>' + esc(c.label) + '</th>'; }).join('') + '</tr>';
+        if (rs.grouping === 'employee') {
+          ((rs.data && rs.data.residents) || []).filter(function (r) { return residentDeptOk(r.id); }).forEach(function (r) {
+            html += '<tr><td class="rs-rowhead"><strong>' + esc(r.name) + '</strong>' +
+              (r.pgy ? '<span>' + esc(r.pgy) + '</span>' : '') + '</td>' +
+              cols.map(function (c) { return '<td>' + employeeCell(r.id, c.a, c.b) + '</td>'; }).join('') + '</tr>';
+          });
+          return html + '</table></div>';
+        }
         types().forEach(function (t) {
           var times = t.startTime ? time12(t.startTime) + ' – ' + time12(t.endTime) : '';
           html += '<tr><td class="rs-rowhead"><strong>' + esc(t.name) + '</strong>' +
@@ -31902,6 +31937,12 @@ window.qsNpOfferSend = function (btn) {
         return api('/api/residency-rules/schedule-page?from=' + qFrom + '&to=' + qTo).then(function (r) {
           if (!r.ok) { $('rs-status').textContent = (r.data && r.data.error) || 'Could not load the resident schedule.'; return; }
           rs.data = r.data;
+          var shiftSel = $('rs-shift-filter');
+          if (shiftSel && shiftSel.options.length <= 1) {
+            (r.data.shiftTypes || []).forEach(function (t) {
+              var o = document.createElement('option'); o.value = t.name; o.textContent = t.name; shiftSel.appendChild(o);
+            });
+          }
           var deptSel = $('rs-dept');
           if (deptSel && deptSel.options.length <= 1) {
             (r.data.departments || []).forEach(function (d) {
@@ -31934,6 +31975,10 @@ window.qsNpOfferSend = function (btn) {
       });
       var deptSel2 = $('rs-dept');
       if (deptSel2) deptSel2.addEventListener('change', function () { rs.dept = deptSel2.value; render(); });
+      var groupingSel = $('rs-grouping');
+      if (groupingSel) groupingSel.addEventListener('change', function () { rs.grouping = groupingSel.value; render(); });
+      var shiftSel2 = $('rs-shift-filter');
+      if (shiftSel2) shiftSel2.addEventListener('change', function () { rs.shift = shiftSel2.value; render(); });
       var makeBtn = $('rs-make');
       if (makeBtn) makeBtn.addEventListener('click', function () {
         if (window.qsOpenResidencyDlg) window.qsOpenResidencyDlg();
@@ -31944,21 +31989,47 @@ window.qsNpOfferSend = function (btn) {
         if (panel && panel.classList.contains('active')) load();
       });
       var pubBtn2 = $('rs-publish');
+      var pubArmed = null, pubArmTimer = null;
+      function rsMsg(m, isErr) {
+        var el = $('rs-status');
+        if (el) el.innerHTML = '<strong style="color:' + (isErr ? '#991b1b' : '#0e7c86') + '">' + esc(m) + '</strong>';
+      }
       if (pubBtn2) pubBtn2.addEventListener('click', function () {
         var year = Number(($('rs-publish-year') || {}).value || 1);
         var s = ((rs.data && rs.data.draftSummary) || []).find(function (x) { return x.academicYear === year; });
-        if (!s) { pageError('Year ' + year + ' has no draft blocks to publish.'); return; }
-        if (!window.confirm('Approve and publish Year ' + year + ' — ' + s.blocks + ' draft blocks for ' + s.residents +
-          ' residents? They will appear on the main schedule as published shifts residents can see.')) return;
+        if (!s) { rsMsg('Year ' + year + ' has no draft blocks to publish.', true); return; }
+        // In-page confirmation (Deepika, 2026-12-27: Approve & publish
+        // "does not work" — window.confirm can be silently suppressed,
+        // so the click did nothing). First tap arms, second publishes.
+        if (pubArmed !== year) {
+          pubArmed = year;
+          pubBtn2.textContent = 'Tap again to publish Year ' + year + ' (' + s.blocks + ' blocks)';
+          rsMsg('Approve and publish Year ' + year + ' — ' + s.blocks + ' draft blocks for ' + s.residents +
+            ' residents? They will appear on the main schedule as published shifts residents can see. Tap the button again to publish.', false);
+          if (pubArmTimer) clearTimeout(pubArmTimer);
+          pubArmTimer = setTimeout(function () {
+            if (pubArmed === year) { pubArmed = null; pubBtn2.textContent = 'Approve & publish'; status(); }
+          }, 15000);
+          return;
+        }
+        pubArmed = null;
+        if (pubArmTimer) { clearTimeout(pubArmTimer); pubArmTimer = null; }
         pubBtn2.disabled = true;
+        pubBtn2.textContent = 'Publishing…';
         api('/api/residency-rules/drafts/publish', { method: 'POST', body: JSON.stringify({ academicYear: year }) }).then(function (r) {
           pubBtn2.disabled = false;
-          if (!r.ok) { pageError((r.data && r.data.error) || 'Could not publish.'); return; }
-          pageSuccess('Published Year ' + year + ': ' + r.data.blocks + ' blocks are now on the main schedule (' +
-            r.data.shiftsCreated + ' shifts created' +
-            (r.data.shiftsAlreadyThere ? ', ' + r.data.shiftsAlreadyThere + ' already there' : '') + ').');
-          load();
-        }).catch(function () { pubBtn2.disabled = false; pageError('Could not publish.'); });
+          pubBtn2.textContent = 'Approve & publish';
+          if (!r.ok) { rsMsg((r.data && r.data.error) || 'Could not publish.', true); return; }
+          load().then(function () {
+            rsMsg('Published Year ' + year + ': ' + r.data.blocks + ' blocks are now on the main schedule (' +
+              r.data.shiftsCreated + ' shifts created' +
+              (r.data.shiftsAlreadyThere ? ', ' + r.data.shiftsAlreadyThere + ' already there' : '') + ').', false);
+          });
+        }).catch(function () {
+          pubBtn2.disabled = false;
+          pubBtn2.textContent = 'Approve & publish';
+          rsMsg('Could not publish — check your connection and try again.', true);
+        });
       });
       // Nav entry: residency companies + owner/scheduler only.
       var probed = false;
