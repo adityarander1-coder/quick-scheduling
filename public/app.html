@@ -1773,6 +1773,14 @@
     #qs-add-member-modal.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.4); display: flex; align-items: flex-start; justify-content: center; z-index: 100; padding: 4vh 12px; overflow-y: auto; }
     #qs-add-member-modal .modal { background: #fff; border-radius: 16px; padding: 1.25rem; width: min(560px, 94vw); max-height: 92vh; overflow-y: auto; }
     #qs-add-member-modal .modal .sub-card { border: none; padding: 0; margin: 0; }
+    /* Residency rules box (Deepika, 2026-12-27): openDlg moves
+       #residency-dlg to <body> so it opens on the Resident schedule
+       page, but the .modal-backdrop overlay positioning is scoped to
+       per-tab selectors (#tab-schedule .modal-backdrop etc.), so at
+       body level the box rendered static at the end of the document —
+       click, nothing visible. Repeat the overlay declarations
+       unscoped for this one element, like #action-dialog above. */
+    #residency-dlg.modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.4); display: flex; align-items: flex-start; justify-content: center; z-index: 1200; padding: 4vh 12px; overflow-y: auto; }
     /* ---- Restyle B, stage 6: Messages polish (cards + avatars + bubbles) ---- */
     .msg-side { display: flex; flex-direction: column; width: 280px; flex-shrink: 0; min-height: 0; }
     .msg-search { margin-bottom: 8px; }
