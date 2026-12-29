@@ -66,6 +66,8 @@ export interface SavedRules {
    * length here: clinic weeks come only from a clinic group's
    * cadence, never from this table. */
   blockLengths: Record<string, number>;
+  /** Residents per week per rotation, keyed "PGY-N|Rotation" (Deepika, 2026-12-28). */
+  capacities: Record<string, number>;
   /** Rotations the director picked for these rules (from the company's shift types). */
   selectedRotations: string[];
   overrides: RuleOverride[];
@@ -694,21 +696,174 @@ export function validateYearAgainstHardRules(
   return failures;
 }
 
+
+/** Residents/week for a rotation: her saved number, else a sensible
+ * default from totals — ceil(residents × weeks / 52), at least 1
+ * (Deepika, 2026-12-28: "ask how many residents per week"). */
+export function capacityOf(capacities: Record<string, number> | undefined, pgy: string, rotation: string, residents: number, weeksEach: number): number {
+  const saved = Number(capacities?.[`${pgy}|${rotation}`] ?? capacities?.[rotation]);
+  if (Number.isInteger(saved) && saved >= 1) return saved;
+  return suggestedCapacity(Math.max(1, residents) * Math.max(0, weeksEach));
+}
+
+/** Feasible residents/week for total demand: ceil(demand/52), plus
+ * one when that would run over 90% full — clinic gaps make a
+ * near-full rotation unpackable in whole blocks (Day Ward 204
+ * resident-weeks at 4/week = 98% full; default is 5/week). */
+export function suggestedCapacity(demand: number): number {
+  const base = Math.max(1, Math.ceil(demand / 52));
+  return demand > 0.9 * base * 52 ? base + 1 : base;
+}
+
+export interface StaggerJob {
+  key: string;
+  /** Weeks to place per rotation (filler counts, excl. locked/clinic). */
+  counts: Record<string, number>;
+  clinicPositions: number[];
+  locked: Map<number, string>;
+  pgy: string;
+}
+
+/**
+ * Staggered cohort assignment (Deepika, 2026-12-28: "You put all
+ * residents at once in each rotation"). Places every resident's
+ * blocks across the 52 weeks so no week exceeds the rotation's
+ * residents/week capacity, clinic/locked weeks stay fixed, blocks
+ * stay whole where possible (split around clinic only when needed,
+ * flagged). Deterministic greedy with restarts: scarcest rotations
+ * first, each chunk to the start with the lowest load. Returns
+ * per-job week lists, or the rotation that could not fit.
+ */
+export function assignStaggered(
+  jobs: StaggerJob[],
+  capacities: Record<string, number>,
+  clinicName: string,
+  blockLengths?: Record<string, number>,
+): { weeks: Map<string, string[]>; flags: Map<string, string[]> } | { failedRotation: string; suggested: number } {
+  const rotations = [...new Set(jobs.flatMap((j) => Object.keys(j.counts).filter((r) => j.counts[r] > 0)))];
+  // Total demand must fit capacity × 52 (locked weeks of that rotation count too).
+  for (const rot of rotations) {
+    const demand = jobs.reduce((s, j) => s + (j.counts[rot] || 0)
+      + [...j.locked.values()].filter((v) => v === rot).length, 0);
+    const cap = capacities[rot] ?? jobs.length;
+    if (demand > cap * 52) return { failedRotation: rot, suggested: suggestedCapacity(demand) };
+  }
+  // Initial placement: each resident's chunks dealt in an order
+  // rotated by resident index, filled into free weeks — already
+  // staggered. Then local search swaps two weeks inside one
+  // resident (counts unchanged) to bring every week inside
+  // capacity while keeping blocks whole where possible.
+  const capOf = (rot: string): number => capacities[rot] ?? jobs.length;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    let seed = 987654321 + attempt * 104729;
+    const rnd = (): number => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+    const slots: (string | null)[][] = jobs.map((j, ji) => {
+      const a: (string | null)[] = new Array(52).fill(null);
+      for (const [i, rot] of j.locked) if (i >= 0 && i < 52) a[i] = rot;
+      for (const pos of j.clinicPositions) if (pos >= 0 && pos < 52 && a[pos] === null) a[pos] = clinicName;
+      const ordered = dealChunks(j.counts, blockLengths, j.pgy);
+      let cursor = (ji * 3 + attempt * 5) % 52;
+      for (const chunk of ordered) {
+        let left = chunk.weeks;
+        while (left > 0) {
+          let placed = false;
+          for (let step = 0; step < 52; step++) {
+            const w = (cursor + step) % 52;
+            if (a[w] === null) { a[w] = chunk.rotation; cursor = w + 1; left--; placed = true; break; }
+          }
+          if (!placed) break;
+        }
+      }
+      return a;
+    });
+    if (slots.some((a) => a.some((v) => v === null))) continue;
+    const load: Record<string, number[]> = {};
+    for (const rot of rotations) load[rot] = new Array(52).fill(0);
+    slots.forEach((a) => a.forEach((v, w) => { if (v && load[v]) load[v][w]++; }));
+    const overPenalty = (rot: string, w: number): number => {
+      const over = Math.max(0, load[rot][w] - capOf(rot));
+      return over * over * 1000 + load[rot][w] * load[rot][w];
+    };
+    const transitions = (ji: number, w: number): number => {
+      const a = slots[ji]; let t = 0;
+      if (w > 0 && a[w] !== a[w - 1]) t++;
+      if (w < 51 && a[w] !== a[w + 1]) t++;
+      return t;
+    };
+    const freeWeeks = jobs.map((j) => {
+      const fixed = new Set<number>([...j.locked.keys(), ...j.clinicPositions]);
+      return Array.from({ length: 52 }, (_, w) => w).filter((w) => !fixed.has(w));
+    });
+    const totalOver = (): number => rotations.reduce((sum, rot) =>
+      sum + load[rot].reduce((t, n) => t + Math.max(0, n - capOf(rot)), 0), 0);
+    let over = totalOver();
+    const iterations = 240000;
+    for (let it = 0; it < iterations && over > 0; it++) {
+      const ji = Math.floor(rnd() * jobs.length);
+      const free = freeWeeks[ji];
+      if (free.length < 2) continue;
+      const w1 = free[Math.floor(rnd() * free.length)];
+      const w2 = free[Math.floor(rnd() * free.length)];
+      if (w1 === w2) continue;
+      const r1 = slots[ji][w1]!, r2 = slots[ji][w2]!;
+      if (r1 === r2 || !load[r1] || !load[r2]) continue;
+      const before = overPenalty(r1, w1) + overPenalty(r1, w2) + overPenalty(r2, w1) + overPenalty(r2, w2)
+        + 60 * (transitions(ji, w1) + transitions(ji, w2));
+      // apply
+      slots[ji][w1] = r2; slots[ji][w2] = r1;
+      load[r1][w1]--; load[r1][w2]++; load[r2][w2]--; load[r2][w1]++;
+      const after = overPenalty(r1, w1) + overPenalty(r1, w2) + overPenalty(r2, w1) + overPenalty(r2, w2)
+        + 60 * (transitions(ji, w1) + transitions(ji, w2));
+      const temp = 8 * (1 - it / iterations) + 0.2;
+      if (after <= before || rnd() < Math.exp(-(after - before) / temp)) {
+        over = totalOver();
+      } else {
+        slots[ji][w1] = r1; slots[ji][w2] = r2;
+        load[r1][w1]++; load[r1][w2]--; load[r2][w2]++; load[r2][w1]--;
+      }
+    }
+    if (over > 0) continue;
+    // Flags: blocks split around clinic (a rotation run interrupted
+    // by clinic then continuing) — short, grouped by caller.
+    const flags = new Map<string, string[]>(jobs.map((j, ji) => {
+      const a = slots[ji]; const out: string[] = [];
+      for (const rot of rotations) {
+        const len = blockLengthOf(blockLengths, rot, j.pgy);
+        if (len < 4) continue;
+        for (let w = 1; w < 51; w++) {
+          if (a[w] === clinicName && a[w - 1] === rot && a[w + 1] === rot) {
+            out.push(`"${rot}" 4-week block was interrupted by a clinic week — it had to be split around the clinic week.`);
+            break;
+          }
+        }
+      }
+      return [j.key, out] as [string, string[]];
+    }));
+    return { weeks: new Map(jobs.map((j, ji) => [j.key, slots[ji] as string[]])), flags };
+  }
+  // Name the scarcest rotation as the one to raise.
+  const rot = [...rotations].sort((a, b) =>
+    jobs.reduce((t, j) => t + (j.counts[b] || 0), 0) / capOf(b)
+    - jobs.reduce((t, j) => t + (j.counts[a] || 0), 0) / capOf(a))[0];
+  return { failedRotation: rot, suggested: (capacities[rot] ?? 1) + 1 };
+}
+
 /** Load a company's saved rules (shared by the rules box, autofill, and the AI planner). */
 export async function loadProgramRules(companyId: string): Promise<SavedRules> {
   const { rows } = await query(
     `SELECT plain_rules AS "plainRules", weeks_json AS weeks, block_lengths_json AS "blockLengths",
-            selected_rotations_json AS "selectedRotations",
+            selected_rotations_json AS "selectedRotations", capacities_json AS capacities,
             overrides_json AS overrides, updated_at AS "updatedAt"
      FROM program_rules WHERE company_id = $1`,
     [companyId],
   );
-  if (!rows.length) return { plainRules: '', weeks: {}, blockLengths: {}, selectedRotations: [], overrides: [] };
+  if (!rows.length) return { plainRules: '', weeks: {}, blockLengths: {}, capacities: {}, selectedRotations: [], overrides: [] };
   const row = rows[0];
   return {
     plainRules: String(row.plainRules || ''),
     weeks: (row.weeks || {}) as WeeksTable,
     blockLengths: (row.blockLengths || {}) as Record<string, number>,
+    capacities: (row.capacities || {}) as Record<string, number>,
     selectedRotations: Array.isArray(row.selectedRotations) ? (row.selectedRotations as string[]) : [],
     overrides: Array.isArray(row.overrides) ? (row.overrides as RuleOverride[]) : [],
     updatedAt: row.updatedAt ? String(row.updatedAt) : null,

@@ -53,6 +53,8 @@ import {
   effectiveYearRanges,
   fillYearRanges,
   buildYearPlan,
+  assignStaggered,
+  capacityOf,
   blockLengthOf,
   acgmePerYearCap,
   cadenceMaxClinicCount,
@@ -288,6 +290,10 @@ async function buildPreview(
   /** Extra-week questions for Preview only (Deepika, 2026-12-28). */
   extraQuestions: { year: number; weeks: number; residentCount: number; names: string[];
     options: { rotation: string; disabled: boolean; reason?: string }[] }[];
+  /** Residents/week too low to fit (Deepika, 2026-12-28) — Preview asks to raise it. */
+  capacityQuestions: { year: number; rotation: string; pgy: string; current: number; suggested: number }[];
+  /** Short weekly counts summary for Preview: rotation -> min–max residents/week + capacity. */
+  weeklyCounts: { year: number; rotation: string; min: number; max: number; capacity: number }[];
 }> {
   const rules = await loadProgramRules(companyId);
   const failures: string[] = [];
@@ -295,7 +301,7 @@ async function buildPreview(
   const warnings: string[] = [];
   const residents = await companyResidents(companyId);
   let residentCounts = countResidentsByPgy(residents);
-  const empty = { ok: false, failures, plans: [] as ResidentPlan[], allResidents: [] as { userId: string; name: string; startPgy: string; clinicGroup: ResidentPlan['clinicGroup']; yearsBuiltFor: number[] }[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[], extraQuestions: [] as { year: number; weeks: number; residentCount: number; names: string[]; options: { rotation: string; disabled: boolean; reason?: string }[] }[] };
+  const empty = { ok: false, failures, plans: [] as ResidentPlan[], allResidents: [] as { userId: string; name: string; startPgy: string; clinicGroup: ResidentPlan['clinicGroup']; yearsBuiltFor: number[] }[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[], extraQuestions: [] as { year: number; weeks: number; residentCount: number; names: string[]; options: { rotation: string; disabled: boolean; reason?: string }[] }[], capacityQuestions: [] as { year: number; rotation: string; pgy: string; current: number; suggested: number }[], weeklyCounts: [] as { year: number; rotation: string; min: number; max: number; capacity: number }[] };
   if (!residents.length) {
     failures.push('No residents with a PGY-1, PGY-2 or PGY-3 job role were found — add residents with PGY job roles first.');
     return empty;
@@ -523,6 +529,88 @@ async function buildPreview(
     return p;
   };
 
+  const capacityQuestions: { year: number; rotation: string; pgy: string; current: number; suggested: number }[] = [];
+  const weeklyCounts: { year: number; rotation: string; min: number; max: number; capacity: number }[] = [];
+  type BlockJob = { plan: ResidentPlan; uid: string; pgy: string; filled: Awaited<ReturnType<typeof fillYearRanges>>;
+    clinicPositions: number[]; locked: Awaited<ReturnType<typeof loadLockedYear>>;
+    applied: RuleOverride[]; myGroup: ClinicGroup | null; yearStart: Date };
+  let blockJobs: BlockJob[] = [];
+  const finalizeBlockJobs = (academicYear: number): void => {
+    if (!blockJobs.length) return;
+    const jobs = blockJobs; blockJobs = [];
+    const rotations = [...new Set(jobs.flatMap((j) => Object.keys(j.filled.counts).filter((r) => j.filled.counts[r] > 0)))];
+    const capacities: Record<string, number> = {};
+    for (const rot of rotations) {
+      let cap = Infinity;
+      for (const pgy of [...new Set(jobs.map((j) => j.pgy))]) {
+        const cohort = jobs.filter((j) => j.pgy === pgy);
+        const weeksEach = Math.max(...cohort.map((j) => (j.filled.counts[rot] || 0) + (j.locked.counts[rot] || 0)), 0);
+        cap = Math.min(cap, capacityOf(rules.capacities, pgy, rot, residentCounts[pgy] || cohort.length, weeksEach));
+      }
+      capacities[rot] = cap;
+    }
+    const assigned = assignStaggered(
+      jobs.map((j) => ({ key: j.uid, counts: j.filled.counts, clinicPositions: j.clinicPositions, locked: j.locked.weekMap, pgy: j.pgy })),
+      capacities, clinicName, rules.blockLengths || {});
+    if ('failedRotation' in assigned) {
+      const rot = assigned.failedRotation;
+      const pgy = jobs[0].pgy;
+      capacityQuestions.push({ year: academicYear, rotation: rot, pgy, current: capacities[rot] ?? 1, suggested: assigned.suggested });
+      notices.push({ kind: 'unmet-minimum', rotation: rot, year: academicYear,
+        message: `${rot}: ${capacities[rot]} residents/week is too few to fit everyone — raise it to ${assigned.suggested} or more.` });
+      return;
+    }
+    for (const rot of rotations) {
+      const perWeek = new Array(52).fill(0);
+      for (const j of jobs) for (const w of assigned.weeks.get(j.uid)!) if (w === rot) perWeek[assigned.weeks.get(j.uid)!.indexOf(w)]++;
+      // recount properly by index
+      perWeek.fill(0);
+      for (const j of jobs) assigned.weeks.get(j.uid)!.forEach((w, i) => { if (w === rot) perWeek[i]++; });
+      weeklyCounts.push({ year: academicYear, rotation: rot, min: Math.min(...perWeek), max: Math.max(...perWeek), capacity: capacities[rot] });
+    }
+    for (const j of jobs) {
+      const weekList = assigned.weeks.get(j.uid)!;
+      for (const flag of assigned.flags.get(j.uid) || []) {
+        notices.push({ kind: 'interrupted-block', residentName: j.plan.name, year: academicYear, message: `${j.plan.name} (${j.pgy}, Year ${academicYear}): ${flag}` });
+      }
+      const counts: Record<string, number> = {};
+      for (const w of weekList) counts[w] = (counts[w] || 0) + 1;
+      for (const [rot, n] of Object.entries(counts)) j.plan.totalCounts[rot] = (j.plan.totalCounts[rot] || 0) + n;
+      const blocks: ResidentPlan['years'][number]['blocks'] = [];
+      const clinicWeeksOut: ResidentPlan['years'][number]['clinicWeeks'] = [];
+      for (let st = 0; st < 52;) {
+        const rot = weekList[st]; let en = st;
+        while (en + 1 < 52 && weekList[en + 1] === rot) en++;
+        const source = j.locked.weekMap.get(st) === rot ? 'rotation' as const
+          : rot === clinicName ? 'clinic' as const : 'block' as const;
+        const b = { rotation: rot, startDate: isoDate(addDays(j.yearStart, st * 7)),
+          endDate: isoDate(addDays(j.yearStart, (en + 1) * 7 - 1)), weeks: en - st + 1, source };
+        blocks.push(b);
+        if (rot === clinicName) clinicWeeksOut.push({ startDate: b.startDate, endDate: b.endDate, weeks: b.weeks, days: j.myGroup?.days || undefined });
+        st = en + 1;
+      }
+      j.plan.years.push({ academicYear, pgy: j.pgy, startDate: isoDate(j.yearStart), counts, blocks,
+        clinicWeeks: clinicWeeksOut, overridesApplied: j.applied, fill: j.filled.fill });
+      for (const flag of j.filled.flags) {
+        notices.push({ kind: 'uneven-block', residentName: j.plan.name, year: academicYear, message: `${j.plan.name} (${j.pgy}, Year ${academicYear}): ${flag}` });
+      }
+      const yearFailures = validateYearAgainstHardRules(counts, weekList);
+      if (yearFailures.length) {
+        j.plan.years.pop();
+        for (const [rot, n] of Object.entries(counts)) j.plan.totalCounts[rot] = (j.plan.totalCounts[rot] || 0) - n;
+        notices.push({ kind: 'hard-rule', residentName: j.plan.name, year: academicYear,
+          message: `${j.plan.name} (${j.pgy}, Year ${academicYear}) was not drafted — a hard rule would break: ${yearFailures.join(' ')}` });
+        continue;
+      }
+      for (const o of j.filled.overflow) {
+        const key = [academicYear, o.rotation, o.extra, o.max, o.clinicCount].join('|');
+        let g = overflowGroups.get(key);
+        if (!g) { g = { year: academicYear, rotation: o.rotation, extra: o.extra, max: o.max, clinicCount: o.clinicCount, names: [] }; overflowGroups.set(key, g); }
+        g.names.push(j.plan.name);
+      }
+      noteSavedYear(j.uid, academicYear, counts, weekList);
+    }
+  };
   for (const academicYear of yearsToBuild) {
     const yearStart = yearStartOf(academicYear);
     for (const r of runResidents) {
@@ -799,67 +887,13 @@ async function buildPreview(
         }
         continue;
       }
-      // Total counts for this year = filler counts + locked weeks +
-      // clinic (cadence). The filler counts exclude locked weeks.
-      const otherWeeks: Record<string, number> = { ...filled.counts };
-      const yearPlan = buildYearPlan({
-        otherWeeks, clinicPositions, clinicName,
-        locked: locked.weekMap, blockLengths: rules.blockLengths || {}, pgy,
-      });
-      for (const flag of yearPlan.flags) {
-        const kind: NoticeItem['kind'] = /interrupted/i.test(flag) ? 'interrupted-block' : /skipped/i.test(flag) ? 'skipped-clinic-week' : 'uneven-block';
-        notices.push({ kind, residentName: plan.name, year: academicYear, message: `${plan.name} (${pgy}, Year ${academicYear}): ${flag}` });
-      }
-      const weekList = yearPlan.weeks;
-      const counts: Record<string, number> = {};
-      for (const w of weekList) counts[w] = (counts[w] || 0) + 1;
-      for (const [rot, n] of Object.entries(counts)) plan.totalCounts[rot] = (plan.totalCounts[rot] || 0) + n;
-      const blocks = yearPlan.blocks.map((b) => ({
-        rotation: b.rotation,
-        startDate: isoDate(addDays(yearStart, b.startWeek * 7)),
-        endDate: isoDate(addDays(yearStart, (b.startWeek + b.weeks) * 7 - 1)),
-        weeks: b.weeks,
-        source: b.source,
-      }));
-      plan.years.push({
-        academicYear,
-        pgy,
-        startDate: isoDate(yearStart),
-        counts,
-        blocks,
-        clinicWeeks: yearPlan.clinicWeeks.map((b) => ({
-          startDate: isoDate(addDays(yearStart, b.startWeek * 7)),
-          endDate: isoDate(addDays(yearStart, (b.startWeek + b.weeks) * 7 - 1)),
-          weeks: b.weeks,
-          days: myGroup?.days || undefined,
-        })),
-        overridesApplied: applied,
-        fill: filled.fill,
-      });
-      for (const flag of filled.flags) {
-        notices.push({ kind: 'uneven-block', residentName: plan.name, year: academicYear, message: `${plan.name} (${pgy}, Year ${academicYear}): ${flag}` });
-      }
-      // Per-year hard rules for this year standing alone. A failure
-      // blocks only this resident's year — the draft is not written
-      // for it, and the notice names the resident and the rule.
-      const yearFailures = validateYearAgainstHardRules(counts, weekList);
-      if (yearFailures.length) {
-        plan.years.pop();
-        for (const [rot, n] of Object.entries(counts)) plan.totalCounts[rot] = (plan.totalCounts[rot] || 0) - n;
-        notices.push({
-          kind: 'hard-rule', residentName: plan.name, year: academicYear,
-          message: `${plan.name} (${pgy}, Year ${academicYear}) was not drafted — a hard rule would break: ${yearFailures.join(' ')}`,
-        });
-        continue;
-      }
-      for (const o of filled.overflow) {
-        const key = [academicYear, o.rotation, o.extra, o.max, o.clinicCount].join('|');
-        let g = overflowGroups.get(key);
-        if (!g) { g = { year: academicYear, rotation: o.rotation, extra: o.extra, max: o.max, clinicCount: o.clinicCount, names: [] }; overflowGroups.set(key, g); }
-        g.names.push(plan.name);
-      }
-      noteSavedYear(uid, academicYear, counts, weekList);
+      // Staggered cohort placement (Deepika, 2026-12-28): collect
+      // every resident first, then assign blocks across the year
+      // inside residents/week — never everyone at once.
+      blockJobs.push({ plan, uid, pgy, filled, clinicPositions: clinicPositions || [],
+        locked, applied, myGroup, yearStart });
     }
+    finalizeBlockJobs(academicYear);
   }
   for (const g of overflowGroups.values()) {
     notices.push({
@@ -909,14 +943,14 @@ async function buildPreview(
     .map((g) => ({ year: g.year, weeks: g.weeks, residentCount: g.names.length, names: g.names,
       options: [...g.options.values()] }));
   const yearsBuilt = [...new Set(plans.flatMap((p) => p.years.map((y) => y.academicYear)))].sort();
-  if (!plans.some((p) => p.years.length) && extraQuestions.length && !failures.length) {
+  if (!plans.some((p) => p.years.length) && (extraQuestions.length || capacityQuestions.length) && !failures.length) {
     // Nothing built yet only because Preview must ask first.
-    return { ok: true, failures: [], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: [] as number[] })), notices, warnings, residents, residentCounts, yearsBuilt: [...new Set(extraQuestions.map((q) => q.year))], yearsSkipped, extraQuestions };
+    return { ok: true, failures: [], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: [] as number[] })), notices, warnings, residents, residentCounts, yearsBuilt: [...new Set(extraQuestions.map((q) => q.year))], yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts };
   }
   if (!plans.some((p) => p.years.length)) {
     // Nothing could be built at all — the run failed, not just
     // flagged. The notices already name what was not possible.
-    return { ok: false, failures: failures.length ? failures : ['Nothing could be built — see the notices for what was not possible.'], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: [], yearsSkipped, extraQuestions };
+    return { ok: false, failures: failures.length ? failures : ['Nothing could be built — see the notices for what was not possible.'], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: [], yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts };
   }
   // The 3-year picture (Deepika, 2026-12-10 — the three yearly
   // schedules together): caps (ICU 6 months, night float 4 months
@@ -959,7 +993,7 @@ async function buildPreview(
   dedupeNotices();
   const finalYearsBuilt = [...new Set(plans.flatMap((p) => p.years.map((y) => y.academicYear)))].sort();
   const keptPlans = plans.filter((p) => p.years.length);
-  return { ok: true, failures: [], plans: keptPlans, allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped, extraQuestions };
+  return { ok: true, failures: [], plans: keptPlans, allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts };
 }
 
 /** Place clinic for an ungrouped resident from a spec (dates + weeks).
@@ -1061,6 +1095,7 @@ router.get('/', requireRole('owner', 'scheduler'), async (req: Request, res: Res
       // has NO min/max and NO block length here: clinic weeks come
       // only from a clinic group's cadence.
       blockLengths: rules.blockLengths || {},
+      capacities: rules.capacities || {},
       selectedRotations: rules.selectedRotations || [],
       overrides: rules.overrides,
       clinicGroups,
@@ -1096,6 +1131,7 @@ router.put('/', requireRole('owner', 'scheduler'), async (req: Request, res: Res
     const plainRules = String(req.body?.plainRules ?? '').slice(0, 20000);
     const weeks = (req.body?.weeks || {}) as WeeksTable;
     const blockLengths = (req.body?.blockLengths || {}) as Record<string, number>;
+    const capacities = (req.body?.capacities || {}) as Record<string, number>;
     const selectedRotations: string[] = Array.isArray(req.body?.selectedRotations) ? req.body.selectedRotations.map(String) : [];
     const overrides = (req.body?.overrides || []) as RuleOverride[];
     if (typeof weeks !== 'object' || Array.isArray(weeks)) {
@@ -1142,6 +1178,16 @@ router.put('/', requireRole('owner', 'scheduler'), async (req: Request, res: Res
       if (n !== 1 && n !== 2 && n !== 4) { errors.push(`"${rot}" block length must be 1, 2 or 4 weeks.`); continue; }
       if (!selectedSet.has(rot.toLowerCase())) { errors.push(`"${rot}" has a block length but is not selected — select it in the rotations for these rules.`); continue; }
       keptBlockLengths[key] = n;
+    }
+    const keptCapacities: Record<string, number> = {};
+    for (const [key, val] of Object.entries(capacities)) {
+      const n = Number(val);
+      const [maybePgy, ...rest] = key.split('|');
+      const rot = rest.length ? rest.join('|') : key;
+      if (rest.length && !PGYS.includes(maybePgy as any)) { errors.push(`"${key}" residents/week year must be PGY-1, PGY-2 or PGY-3.`); continue; }
+      if (!Number.isInteger(n) || n < 1 || n > 200) { errors.push(`"${rot}" residents/week must be a whole number from 1 to 200.`); continue; }
+      if (!selectedSet.has(rot.toLowerCase())) continue;
+      keptCapacities[key] = n;
     }
     if (!Array.isArray(overrides)) {
       errors.push('Overrides were not sent correctly.');
@@ -1191,15 +1237,15 @@ router.put('/', requireRole('owner', 'scheduler'), async (req: Request, res: Res
       return false;
     });
     await query(
-      `INSERT INTO program_rules (company_id, plain_rules, weeks_json, block_lengths_json, selected_rotations_json, overrides_json, updated_by, updated_at)
-       VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7, now())
+      `INSERT INTO program_rules (company_id, plain_rules, weeks_json, block_lengths_json, selected_rotations_json, overrides_json, capacities_json, updated_by, updated_at)
+       VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6::jsonb, $7::jsonb, $8, now())
        ON CONFLICT (company_id) DO UPDATE
        SET plain_rules = EXCLUDED.plain_rules, weeks_json = EXCLUDED.weeks_json,
            block_lengths_json = EXCLUDED.block_lengths_json,
            selected_rotations_json = EXCLUDED.selected_rotations_json,
-           overrides_json = EXCLUDED.overrides_json, updated_by = EXCLUDED.updated_by,
+           overrides_json = EXCLUDED.overrides_json, capacities_json = EXCLUDED.capacities_json, updated_by = EXCLUDED.updated_by,
            updated_at = now()`,
-      [companyId, plainRules, JSON.stringify(keptWeeks), JSON.stringify(keptBlockLengths), JSON.stringify(selectedRotations), JSON.stringify(keptOverrides), req.session.userId],
+      [companyId, plainRules, JSON.stringify(keptWeeks), JSON.stringify(keptBlockLengths), JSON.stringify(selectedRotations), JSON.stringify(keptOverrides), JSON.stringify(keptCapacities), req.session.userId],
     );
     // Conflicting plain-words rules do NOT become active: they are saved
     // flagged as conflicting and autofill ignores them (autofill reads
@@ -1321,6 +1367,8 @@ function previewResponse(result: Awaited<ReturnType<typeof buildPreview>>) {
     residentCounts: result.residentCounts,
     notices: result.notices,
     extraQuestions: result.extraQuestions,
+    capacityQuestions: result.capacityQuestions,
+    weeklyCounts: result.weeklyCounts,
     // Maximum-above-ACGME-maximum notifications ride along with the
     // preview (they do not block the run).
     warnings: result.warnings,
@@ -1375,6 +1423,10 @@ router.post('/autofill/apply', requireRole('owner', 'scheduler'), async (req: Re
     const result = await buildPreview(companyId, parsed.opts);
     if (!result.ok) {
       res.status(400).json({ ok: false, failures: result.failures, notices: result.notices, warnings: result.warnings, yearsSkipped: result.yearsSkipped });
+      return;
+    }
+    if (result.capacityQuestions.length) {
+      res.status(400).json({ ok: false, failures: ['Raise residents/week in Preview first.'], notices: result.notices, warnings: result.warnings, yearsSkipped: result.yearsSkipped, capacityQuestions: result.capacityQuestions });
       return;
     }
     if (result.extraQuestions.length) {

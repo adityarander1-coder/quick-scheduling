@@ -3009,15 +3009,14 @@
             </div>
           </div>
           <div id="rd-pane-schedule">
-          <p style="font-size:0.92rem;color:var(--dim);margin:0.5rem 0 0">Weeks are per resident. Drafts only — nothing publishes automatically.</p>
+          
           <div id="rd-error" class="alert alert-error hidden" role="alert" style="margin-top:0.8rem"></div>
           <div id="rd-counts" style="margin-top:0.8rem"></div>
           <div id="rd-group-warnings" style="margin-top:0.4rem"></div>
           <div id="rd-range-errors" style="margin-top:0.4rem"></div>
 
           <div class="sub-card" style="margin-top:0.8rem">
-            <h3 style="margin:0 0 0.4rem">1. Start and end date — pick first</h3>
-            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Fill and draft covers exactly this date range. A year is built only when its whole 52 weeks fall inside the range — if the range ends mid-year, that year is named as not built.</p>
+            <h3 style="margin:0 0 0.4rem">Dates</h3>
             <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
               <label style="font-size:0.9rem">Start <input type="date" id="rd-start" style="padding:6px 8px;border:1px solid var(--border);border-radius:8px"></label>
               <label style="font-size:0.9rem">End <input type="date" id="rd-end" style="padding:6px 8px;border:1px solid var(--border);border-radius:8px"></label>
@@ -3025,8 +3024,7 @@
           </div>
 
           <div class="sub-card" style="margin-top:0.8rem">
-            <h3 style="margin:0 0 0.4rem">2. Fill rotations</h3>
-            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Clinic is a rotation, filled first on its own — a resident on clinic does only clinic that week. Clinic has NO min or max: its weeks come only from a group's cadence. A group of residents does clinic together: give the group a name, tick exactly who belongs, set the cadence (every Nth week, e.g. 5 = weeks 5, 10, 15, 20…), the dates (from–to) and the days of the week (e.g. Mon, Wed, Fri). Autofill only places the group's clinic on the selected days inside the selected dates. You can also ask Task in plain words, e.g. "put Priya, Alex and Jordan in a clinic group".</p>
+            <h3 style="margin:0 0 0.4rem">Clinic groups</h3>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:0.5rem">
               <label style="font-size:0.9rem">Group name<br><input id="rd-cg-name" type="text" placeholder="Group name (e.g. Tuesday clinic)" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px;min-width:180px"></label>
               <label style="font-size:0.9rem">Every Nth week<br><input id="rd-cg-cadence" type="number" min="2" max="52" step="1" placeholder="e.g. 5" style="width:80px;padding:0.4rem;border:1px solid var(--border);border-radius:8px"></label>
@@ -3057,27 +3055,17 @@
           </div>
 
           <div class="sub-card" style="margin-top:0.8rem">
-            <h3 style="margin:0 0 0.4rem">3. Option 1 — Filling rotations</h3>
-            <p style="font-size:0.92rem;color:var(--dim);margin:0">Pick rotations and fill them — clinic from its groups, other rotations at their minimums (or the weeks you give), in the weeks still free. Weeks filled here are LOCKED: Filling the blocks can never overwrite them. Filling rotations is a separate option — doing it never requires doing Filling the blocks.</p>
+            <h3 style="margin:0 0 0.4rem">Fill</h3>
             <label style="display:flex;gap:0.4rem;align-items:center;font-size:0.95rem;margin-top:0.5rem"><input type="radio" name="rd-mode" value="rotations" checked> Fill rotations</label>
-          </div>
-
-          <div class="sub-card" style="margin-top:0.8rem">
-            <h3 style="margin:0 0 0.4rem">4. Option 2 — Filling the blocks</h3>
-            <p style="font-size:0.92rem;color:var(--dim);margin:0">The min/max rules below fill the blocks. It fills only the weeks still empty — weeks already filled by Filling rotations stay exactly as they are. A 4-week block is kept whole where possible; if a fixed rotation interrupts it, the preview says so plainly.</p>
             <label style="display:flex;gap:0.4rem;align-items:center;font-size:0.95rem;margin-top:0.5rem"><input type="radio" name="rd-mode" value="blocks"> Fill the blocks</label>
           </div>
 
           <div class="sub-card" style="margin-top:0.8rem">
-            <h3 style="margin:0 0 0.4rem">5. Program rules</h3>
-            <h4 style="margin:0.6rem 0 0.4rem">Rotations in these rules — pick first</h4>
-            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Pick the rotations from your company's shift types. Only picked rotations appear in the weeks table below and are scheduled by autofill. Removing one later never deletes the shift type itself or past schedules — it only takes it out of these rules (its weeks are cleared, and you rebalance the year to 52).</p>
+            <h3 style="margin:0 0 0.4rem">Program rules</h3>
+            <h4 style="margin:0.6rem 0 0.4rem">Rotations</h4>
             <div id="rd-rotations-pick"><p class="muted">Loading…</p></div>
-            <h4 style="margin:0.8rem 0 0.4rem">Min–max weeks per resident (you give minimums only, never totals)</h4>
-            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">For each rotation, the minimum weeks a resident must get and the maximum weeks they may get. Autofill meets every minimum, respects every maximum, and fills the remaining weeks to 52 on its own — which electives, in what order — never breaking a rule to make a nicer schedule. Block length: some rotations are preferably filled in 4-week blocks — pick 1, 2 or 4 weeks per block per rotation. If the weeks do not divide evenly into the block length, the preview says so instead of silently splitting a block. Clinic is NOT in this table — clinic weeks come only from a group's cadence above.</p>
             <div id="rd-weeks-wrap"><p class="muted">Loading…</p></div>
-            <h4 style="margin:0.8rem 0 0.4rem">Per-resident exceptions (named overrides)</h4>
-            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Rotations are equal in general — every resident in the same PGY gets the same weeks per rotation. An override is an explicit named exception for one resident.</p>
+            <h4 style="margin:0.8rem 0 0.4rem">Exceptions</h4>
             <div id="rd-ov-list"></div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-top:0.5rem">
               <label style="font-size:0.9rem">Resident<br><select id="rd-ov-resident" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px"></select></label>
@@ -3086,14 +3074,13 @@
               <label style="font-size:0.9rem">Reason<br><input id="rd-ov-reason" type="text" placeholder="Why this resident is different" style="padding:0.4rem;border:1px solid var(--border);border-radius:8px;min-width:200px"></label>
               <button type="button" id="rd-ov-add" class="btn-secondary">Add exception</button>
             </div>
-            <h4 style="margin:0.8rem 0 0.4rem">Program rules (plain words, one per line)</h4>
+            <h4 style="margin:0.8rem 0 0.4rem">Other rules</h4>
             <textarea id="rd-plain" rows="4" style="width:100%;padding:8px 12px;border:1px solid var(--border);border-radius:8px" placeholder="e.g. PGY-1: at least 18 weeks wards"></textarea>
             <div id="rd-conflicts" style="margin-top:0.5rem"></div>
           </div>
 
           <div class="sub-card" style="margin-top:0.8rem">
-            <h3 style="margin:0 0 0.4rem">6. Fill and draft</h3>
-            <p style="font-size:0.92rem;color:var(--dim);margin:0 0 0.5rem">Pick the year(s), preview, then Fill and draft. Each year is previewed and approved on its own; each year can be rebuilt without touching the others. A hard-rule failure in one year blocks only that year and names it. Draft only — nothing publishes until approved.</p>
+            <h3 style="margin:0 0 0.4rem">Preview</h3>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:0.5rem">
               <span style="font-size:0.9rem">Years:</span>
               <button type="button" class="btn-secondary" data-rd-year="1">Year 1</button>
@@ -3102,7 +3089,7 @@
               <button type="button" class="btn-secondary" id="rd-years-all">All 3 years together</button>
             </div>
             <div id="rd-fill-rotations" style="margin-bottom:0.5rem">
-              <p style="font-size:0.92rem;margin:0 0 0.3rem"><strong>Rotations to fill</strong> (Filling rotations only — tick which rotations to fill):</p>
+              <p style="font-size:0.92rem;margin:0 0 0.3rem"><strong>Rotations to fill</strong></p>
               <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:0.3rem">
                 <button type="button" id="rd-rot-all" class="btn-secondary">Select all</button>
                 <button type="button" id="rd-rot-clear" class="btn-secondary">Clear all</button>
@@ -3225,9 +3212,7 @@
           if (!box) return;
           var c = data.residentCounts || { 'PGY-1': 0, 'PGY-2': 0, 'PGY-3': 0 };
           var total = (c['PGY-1'] || 0) + (c['PGY-2'] || 0) + (c['PGY-3'] || 0);
-          box.innerHTML = '<p style="margin:0;font-size:0.95rem">Residents in this program (live from the roster — adding or end-dating a resident moves these at once): ' +
-            '<strong>PGY-1 ×' + (c['PGY-1'] || 0) + '</strong> · <strong>PGY-2 ×' + (c['PGY-2'] || 0) + '</strong> · <strong>PGY-3 ×' + (c['PGY-3'] || 0) + '</strong>' +
-            ' — ' + total + ' resident' + (total === 1 ? '' : 's') + ' in total. Autofill builds one equal schedule per resident in each year.</p>';
+          box.innerHTML = '<p style="margin:0;font-size:0.95rem"><strong>PGY-1 ×' + (c['PGY-1'] || 0) + '</strong> · <strong>PGY-2 ×' + (c['PGY-2'] || 0) + '</strong> · <strong>PGY-3 ×' + (c['PGY-3'] || 0) + '</strong></p>';
           var warn = $('rd-group-warnings');
           if (warn) {
             var list = data.groupWarnings || [];
@@ -3321,6 +3306,22 @@
           });
           var bl = gatherBlockLengths();
           data.blockLengths = Object.assign({}, data.blockLengths || {}, bl);
+          data.capacities = Object.assign({}, data.capacities || {}, gatherCapacities());
+        }
+        function defaultCapacity(p, name) {
+          var saved = data.capacities && (data.capacities[p + '|' + name] != null ? data.capacities[p + '|' + name] : data.capacities[name]);
+          if (saved != null && Number(saved) >= 1) return Number(saved);
+          var residents = (data.residentCounts && data.residentCounts[p]) || 1;
+          var weeks = Number(cellVal(p, name, 'min')) || 0;
+          var base = Math.max(1, Math.ceil(residents * weeks / 52)); return residents * weeks > 0.9 * base * 52 ? base + 1 : base;
+        }
+        function gatherCapacities() {
+          var out = {};
+          document.querySelectorAll('input[data-rd-cap]').forEach(function (inp) {
+            var n = Number(inp.value);
+            if (Number.isInteger(n) && n >= 1) out[inp.getAttribute('data-rd-cap-pgy') + '|' + inp.getAttribute('data-rd-cap')] = n;
+          });
+          return out;
         }
         function renderWeeks() {
           var wrap = $('rd-weeks-wrap');
@@ -3341,31 +3342,27 @@
             var p = 'PGY-' + yr;
             var wl = (data.weeksLeft && data.weeksLeft[p]) || { clinic: 0, left: 52 };
             html += '<div data-rd-year-table="' + yr + '" style="margin-top:1rem">' +
-              '<h4 style="margin:0 0 0.2rem">Year ' + yr + ' (' + p + ')</h4>' +
-              '<p data-rd-weeks-left="' + yr + '" style="margin:0 0 0.4rem;font-size:0.92rem;color:var(--dim)">52 weeks − ' + wl.clinic + ' clinic weeks = <strong>' + wl.left + ' weeks left</strong> to fill in Year ' + yr + '. Minimums and maximums below are judged against the ' + wl.left + ' weeks left.</p>' +
-              '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.92rem"><thead><tr><th style="text-align:left;padding:6px;border-bottom:2px solid var(--border)">Rotation</th><th style="padding:6px;border-bottom:2px solid var(--border)">Block</th>' +
-              '<th style="padding:6px;border-bottom:2px solid var(--border)">' + p + ' min–max</th>' +
-              '<th style="padding:6px;border-bottom:2px solid var(--border)">3-year total min–max</th></tr></thead><tbody>';
+              '<h4 style="margin:0 0 0.2rem">Year ' + yr + ' · ' + wl.left + ' weeks left</h4>' +
+              '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.92rem"><thead><tr><th style="text-align:left;padding:6px;border-bottom:2px solid var(--border)">Rotation</th>' +
+              '<th style="padding:6px;border-bottom:2px solid var(--border)">Min</th><th style="padding:6px;border-bottom:2px solid var(--border)">Max</th>' +
+              '<th style="padding:6px;border-bottom:2px solid var(--border)">Block</th><th style="padding:6px;border-bottom:2px solid var(--border)">Residents/week</th><th style="padding:6px;border-bottom:2px solid var(--border)"></th></tr></thead><tbody>';
             rows.forEach(function (name) {
               var cap = acgmeCap(name);
               var blRaw = data.blockLengths && (data.blockLengths[p + '|' + name] != null ? data.blockLengths[p + '|' + name] : data.blockLengths[name]);
               var bl = blRaw != null ? Number(blRaw) : 2;
-              html += '<tr><td style="padding:6px;border-bottom:1px solid var(--border);white-space:nowrap">' + esc(name) + ' <button type="button" data-rd-info="' + esc(name) + '" aria-label="ACGME info for ' + esc(name) + '" title="ACGME info" style="border:0;background:none;color:#0e7c86;cursor:pointer;font-size:1rem;padding:2px 4px">ⓘ</button></td>' +
+              html += '<tr><td style="padding:6px;border-bottom:1px solid var(--border)">' + esc(name) + '</td>' +
+                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="min" value="' + esc(cellVal(p, name, 'min')) + '" style="width:52px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center"></td>' +
+                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="max" value="' + esc(cellVal(p, name, 'max')) + '" style="width:52px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">' +
+                (cap ? '<div style="font-size:0.7rem;color:var(--dim)">' + esc(cap.label) + '</div>' : '') + '</td>' +
                 '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><select data-rd-bl="' + esc(name) + '" data-rd-bl-pgy="' + p + '" style="padding:0.3rem;border:1px solid var(--border);border-radius:6px">' +
                 [1, 2, 4].map(function (n) { return '<option value="' + n + '"' + (bl === n ? ' selected' : '') + '>' + n + 'w</option>'; }).join('') + '</select></td>' +
-                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap">' +
-                '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="min" value="' + esc(cellVal(p, name, 'min')) + '" placeholder="min" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">–' +
-                '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="max" value="' + esc(cellVal(p, name, 'max')) + '" placeholder="max" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">' +
-                (cap ? '<div style="font-size:0.75rem;color:var(--dim)">' + esc(cap.label) + '</div>' : '') + '</td>' +
-                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap" data-rd-total-rot="' + esc(name) + '">–</td></tr>' +
-                '<tr data-rd-info-row="' + esc(name) + '" class="hidden"><td colspan="4" style="padding:8px 10px;border-bottom:1px solid var(--border);background:#f0fdfa;color:#101828;font-size:0.9rem;line-height:1.6"><strong>' + esc(name) + '</strong><br>' + esc(acgmeInfo(name)) + '</td></tr>';
+                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><input type="number" min="1" max="200" step="1" data-rd-cap="' + esc(name) + '" data-rd-cap-pgy="' + p + '" value="' + defaultCapacity(p, name) + '" aria-label="Residents per week for ' + esc(name) + '" style="width:52px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center"></td>' +
+                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><button type="button" data-rd-info="' + esc(name) + '" aria-label="ACGME info for ' + esc(name) + '" title="ACGME info" style="border:0;background:none;color:#0e7c86;cursor:pointer;font-size:1rem;padding:2px 4px">ⓘ</button></td></tr>' +
+                '<tr data-rd-info-row="' + esc(name) + '" class="hidden"><td colspan="6" style="padding:8px 10px;border-bottom:1px solid var(--border);background:#f0fdfa;color:#101828;font-size:0.9rem;line-height:1.6">' + esc(acgmeInfo(name)) + '</td></tr>';
             });
-            html += '</tbody><tfoot>' +
-              '<tr><td style="padding:6px;font-weight:700">Minimums total (must be ≤ ' + wl.left + ' weeks left)</td><td></td>' +
-              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-min-' + p + '">0</td><td></td></tr>' +
-              '<tr><td style="padding:6px;font-weight:700">Maximums total (must be ≥ ' + wl.left + ' weeks left)</td><td></td>' +
-              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-max-' + p + '">0</td><td></td></tr>' +
-              '</tfoot></table></div></div>';
+            html += '</tbody><tfoot><tr><td style="padding:6px;font-weight:700">Total</td>' +
+              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-min-' + p + '">0</td>' +
+              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-max-' + p + '">0</td><td colspan="3"></td></tr></tfoot></table></div></div>';
           });
           wrap.innerHTML = html;
           wrap.querySelectorAll('input[data-rd-rot]').forEach(function (inp) {
@@ -3393,22 +3390,6 @@
             if (cmin) { cmin.textContent = mn; cmin.style.color = mn > left ? '#991b1b' : ''; }
             var cmax = $('rd-total-max-' + p);
             if (cmax) { cmax.textContent = mx; cmax.style.color = (mx > 0 && mx < left) ? '#991b1b' : ''; }
-          });
-          // 3-year total per rotation (Year 1+2+3), live as edited,
-          // next to the ACGME cap where one exists (Deepika,
-          // 2026-12-28: "also give three-year total").
-          document.querySelectorAll('[data-rd-total-rot]').forEach(function (cell) {
-            var name = cell.getAttribute('data-rd-total-rot');
-            var mn = 0, mx = 0;
-            ['PGY-1', 'PGY-2', 'PGY-3'].forEach(function (p) {
-              var minInp = document.querySelector('input[data-rd-rot="' + name + '"][data-rd-pgy="' + p + '"][data-rd-which="min"]');
-              var maxInp = document.querySelector('input[data-rd-rot="' + name + '"][data-rd-pgy="' + p + '"][data-rd-which="max"]');
-              mn += minInp ? Number(minInp.value) || 0 : 0;
-              var cap = acgmeCap(name);
-              mx += maxInp && maxInp.value !== '' ? Number(maxInp.value) || 0 : (cap ? cap.perYear : 52);
-            });
-            var cap2 = acgmeCap(name);
-            cell.innerHTML = mn + '–' + mx + (cap2 ? '<div style="font-size:0.75rem;color:' + (mx > cap2.total ? '#991b1b' : 'var(--dim)') + '">' + esc(cap2.label) + '</div>' : '');
           });
         }
         function gatherWeeks() {
@@ -3545,14 +3526,14 @@
         function renderNotices(notices, yearsBuilt) {
           var box = $('rd-notices');
           if (!box) return;
-          var list = notices || [];
+          var seenN = {}; var list = (notices || []).filter(function (n) { if (seenN[n.message]) return false; seenN[n.message] = true; return true; });
           if (!list.length) { box.innerHTML = ''; return; }
           box.innerHTML = '<div style="border:1.5px solid #d97706;background:#fffbeb;border-radius:10px;padding:10px 12px">' +
-            '<p style="margin:0 0 0.4rem;font-weight:700;color:#92400e">⚠ What was NOT possible — read before approving the draft:</p>' +
+            '<p style="margin:0 0 0.4rem;font-weight:700;color:#92400e">⚠ Check:</p>' +
             list.map(function (n) {
               return '<p style="margin:0.25rem 0;font-size:0.92rem;color:#78350f">• ' + esc(n.message) + '</p>';
             }).join('') +
-            '<p style="margin:0.4rem 0 0;font-size:0.85rem;color:#92400e">This stays visible with the draft until the draft is approved or discarded.</p></div>';
+'</div>';
         }
         function renderStoredNotices() {
           var all = [];
@@ -3574,7 +3555,7 @@
               byYear[d.academicYear].residents[d.userId] = true;
               byYear[d.academicYear].sources[d.source || 'block'] = (byYear[d.academicYear].sources[d.source || 'block'] || 0) + 1;
             });
-            box.textContent = 'Draft blocks saved (draft only — nothing published): ' +
+            box.textContent = 'Draft: ' +
               Object.keys(byYear).sort().map(function (y) {
                 var s = byYear[y].sources;
                 var src = Object.keys(s).map(function (k) { return s[k] + ' ' + (k === 'rotation' ? 'filled by rotations' : k === 'clinic' ? 'clinic' : 'filled by blocks'); }).join(', ');
@@ -3706,6 +3687,7 @@
             plainRules: ($('rd-plain') || {}).value || '',
             weeks: gatherWeeks(),
             blockLengths: gatherBlockLengths(),
+            capacities: gatherCapacities(),
             selectedRotations: gatherSelectedRotations(),
             overrides: overrides,
           };
@@ -3714,6 +3696,7 @@
               data.selectedRotations = body.selectedRotations.slice();
               data.weeks = body.weeks;
               data.blockLengths = body.blockLengths;
+              data.capacities = body.capacities;
               data.overrides = overrides.slice();
               var note = '';
               if (r.data && r.data.removedRotations && r.data.removedRotations.length) {
@@ -3839,6 +3822,19 @@
                   '</button>';
               }).join('') + '</div></div>';
           });
+          (d.capacityQuestions || []).forEach(function (q) {
+            html += '<div class="rd-prev-extra"><p class="rd-prev-extra-q">' +
+              esc(q.rotation + ': how many residents per week? ' + q.current + ' is too few.') + '</p>' +
+              '<div class="rd-prev-extra-opts"><input type="number" min="1" max="200" step="1" value="' + q.suggested +
+              '" data-rd-cap-q="' + esc(q.rotation) + '" data-rd-cap-q-pgy="' + esc(q.pgy) +
+              '" style="width:64px;padding:0.4rem;border:1px solid var(--border);border-radius:6px;text-align:center">' +
+              '<button type="button" class="btn" data-rd-cap-use="' + esc(q.rotation) + '">Use and Preview again</button></div></div>';
+          });
+          if (d.weeklyCounts && d.weeklyCounts.length) {
+            html += '<p class="rd-prev-totals">Residents/week: ' + esc(d.weeklyCounts.map(function (w) {
+              return w.rotation + ' ' + (w.min === w.max ? w.max : w.min + '–' + w.max) + ' (max ' + w.capacity + ')';
+            }).join(' · ')) + '</p>';
+          }
           // Flatten resident-years for the years in this run.
           var rows = [];
           (d.residents || []).forEach(function (res) {
@@ -3861,21 +3857,6 @@
             pgys.forEach(function (pgy) {
               var pgyRows = yearRows.filter(function (r) { return r.y.pgy === pgy; });
               html += '<p class="rd-prev-pgy">' + esc((years.length > 1 ? 'Year ' + yr + ' · ' : '') + pgy) + '</p>';
-              // Per-PGY totals across residents (blocks mode, and any
-              // non-clinic rotations filled in rotations mode).
-              var totals = {};
-              pgyRows.forEach(function (r) {
-                Object.entries(r.y.counts || {}).forEach(function (kv) {
-                  if (kv[1] > 0) totals[kv[0]] = (totals[kv[0]] || 0) + kv[1];
-                });
-              });
-              var totalEntries = Object.entries(totals);
-              var showTotals = body.mode === 'blocks' || totalEntries.some(function (kv) { return !/clinic/i.test(kv[0]); });
-              if (showTotals && totalEntries.length) {
-                html += '<p class="rd-prev-totals">' + esc(pgy + ' totals across ' + pgyRows.length + ' resident' +
-                  (pgyRows.length === 1 ? '' : 's') + ': ' +
-                  totalEntries.map(function (kv) { return kv[0] + ' ' + kv[1] + 'w'; }).join(', ') + '.') + '</p>';
-              }
               // Group cards.
               var groups = [], gIndex = {};
               var ungrouped = [];
@@ -3898,26 +3879,7 @@
                 var lo = perResident.length ? Math.min.apply(null, perResident) : 0, hi = perResident.length ? Math.max.apply(null, perResident) : 0;
                 var pill = hi === 0 ? 'No clinic weeks'
                   : 'Clinic ' + (lo === hi ? hi : lo + '–' + hi) + ' week' + (hi === 1 ? '' : 's') + ' each';
-                var meta = [(grows.length || (unbuiltNames || []).length) + ' resident' + ((grows.length || (unbuiltNames || []).length) === 1 ? '' : 's'), pgy];
-                if (cadenceWeeks) meta.push('every ' + rdOrdinal(cadenceWeeks) + ' week');
-                meta.push('Year ' + yr + ' from ' + rdPlainDate(grows.length ? grows[0].y.startDate : body.startDate));
-                var seen = {}, chips = [];
-                grows.forEach(function (r) {
-                  rdClinicBlocks(r.y).forEach(function (b) {
-                    var k = b.startDate + '|' + b.endDate;
-                    if (!seen[k]) { seen[k] = true; chips.push(b); }
-                  });
-                });
-                chips.sort(function (a, b) { return String(a.startDate).localeCompare(String(b.startDate)); });
-                var chipsHtml = chips.length
-                  ? '<div class="rd-prev-chips">' + chips.map(function (b) {
-                      return '<span class="rd-prev-chip">' + esc(rdRange(b.startDate, b.endDate)) +
-                        (b.weeks > 1 ? ' · ' + b.weeks + 'w' : '') + '</span>';
-                    }).join('') + '</div>'
-                  : '';
-                var locked = grows.some(function (r) {
-                  return (r.y.blocks || []).some(function (b) { return b.source === 'rotation' || b.source === 'clinic'; });
-                }) ? '<div class="rd-prev-locked">Locked — blocks cannot overwrite these weeks.</div>' : '';
+                var meta = [(grows.length || (unbuiltNames || []).length) + ' residents'];
                 var unbuiltNote = (unbuiltNames && unbuiltNames.length)
                   ? '<div class="rd-prev-note">Not built in this run: ' + esc(unbuiltNames.join(' · ')) + ' — see the notices above.</div>' : '';
                 var allNames = grows.map(function (r) { return r.res.name; })
@@ -3927,7 +3889,7 @@
                   '<span class="rd-prev-pill">' + esc(pill) + '</span></div>' +
                   '<div class="rd-prev-names">' + esc(allNames.join(' · ')) + '</div>' +
                   '<div class="rd-prev-meta">' + esc(meta.join(' · ')) + '</div>' +
-                  chipsHtml + locked + (grows.length ? unbuiltNote : '') + '</div>';
+                  (grows.length ? unbuiltNote : '') + '</div>';
               };
               var unbuiltHere = unbuilt.filter(function (a) { return pgyOfYear(a.startPgy, yr) === pgy; });
               groups.forEach(function (g) {
@@ -3960,19 +3922,6 @@
                 });
               });
               if (ovLines.length) html += '<div class="rd-prev-note">⚑ Exceptions: ' + esc(ovLines.join('; ')) + '</div>';
-              var fillSeen = {}, fillLines = [];
-              pgyRows.forEach(function (r) {
-                (r.y.fill || []).forEach(function (f) {
-                  var k = f.rotation + '|' + f.final + '|' + f.reason;
-                  if (!fillSeen[k]) { fillSeen[k] = { f: f, n: 0 }; fillLines.push(fillSeen[k]); }
-                  fillSeen[k].n++;
-                });
-              });
-              if (fillLines.length) {
-                html += '<div class="rd-prev-fill">Fill: ' + esc(fillLines.map(function (x) {
-                  return x.f.rotation + ' ' + x.f.final + 'w for ' + x.n + ' resident' + (x.n === 1 ? '' : 's') + ' (' + x.f.reason + ')';
-                }).join('; ')) + '</div>';
-              }
             });
           });
           return html;
@@ -3997,13 +3946,10 @@
                 ' (' + ['PGY-1', 'PGY-2', 'PGY-3'].filter(function (p) { return d.residentCounts[p]; }).map(function (p) { return p + ' ×' + d.residentCounts[p]; }).join(', ') + ').'
               : '';
             if (msg) {
-              msg.innerHTML = '<strong class="rd-msg-ok">Preview is valid.</strong> ' + esc(countsLine) + ' Check below, then Fill and draft.' +
-                ((d.ignoredConflicts && d.ignoredConflicts.length) ? '<br><span class="rd-msg-err">⚠ ' + d.ignoredConflicts.length + ' conflicting rule(s) are flagged inactive and were ignored by this autofill.</span>' : '') +
-                ((d.warnings && d.warnings.length) ? '<br><span class="rd-msg-warn">⚠ ' + d.warnings.map(esc).join('<br>⚠ ') + '</span>' : '') +
-                ((d.yearsSkipped && d.yearsSkipped.length) ? '<br><span class="rd-msg-err">⚠ ' + d.yearsSkipped.map(function (y) { return esc(y.reason); }).join(' ') + '</span>' : '');
+              msg.innerHTML = '<strong class="rd-msg-ok">Preview is valid.</strong> ' + esc(countsLine);
             }
             renderNotices(d.notices || []);
-            var needsChoice = !!(d.extraQuestions && d.extraQuestions.length);
+            var needsChoice = !!((d.extraQuestions && d.extraQuestions.length) || (d.capacityQuestions && d.capacityQuestions.length));
             if (needsChoice && msg) msg.innerHTML = '<strong>Preview needs your choice below.</strong>';
             if (applyBtn) applyBtn.disabled = needsChoice;
             if (prev) prev.innerHTML = renderPreviewSummary(d, body);
@@ -4016,6 +3962,17 @@
         });
         var prevBox = $('rd-af-preview-box');
         if (prevBox) prevBox.addEventListener('click', function (ev) {
+          var capBtn = ev.target.closest ? ev.target.closest('button[data-rd-cap-use]') : null;
+          if (capBtn) {
+            var rot = capBtn.getAttribute('data-rd-cap-use');
+            var qInp = prevBox.querySelector('input[data-rd-cap-q="' + rot + '"]');
+            var pgy = qInp ? qInp.getAttribute('data-rd-cap-q-pgy') : 'PGY-1';
+            var cell = document.querySelector('input[data-rd-cap="' + rot + '"][data-rd-cap-pgy="' + pgy + '"]');
+            if (cell && qInp) cell.value = qInp.value;
+            var sb = $('rd-save-btn'); if (sb) sb.click();
+            setTimeout(runPreview, 900);
+            return;
+          }
           var b = ev.target.closest ? ev.target.closest('button[data-rd-extra-rot]') : null;
           if (!b || b.disabled) return;
           extraChoices[b.getAttribute('data-rd-extra-year') + '|' + b.getAttribute('data-rd-extra-weeks')] =
