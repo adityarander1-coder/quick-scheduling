@@ -2993,7 +2993,18 @@
             <button type="button" id="rd-save-btn" class="btn">Save program rules</button>
             <button type="button" id="rd-close" class="btn-secondary">Close</button>
           </div>
-          <p style="font-size:0.92rem;color:var(--dim);margin:0.5rem 0 0">Rules for residency scheduling. The AI autofill and the Task/Email AI planner both use these rules. Hard ACGME/ABIM rules are shown read-only and can never be edited away. Weeks are per resident — every resident in the same PGY gets the same weeks per rotation by default; a per-resident override is an explicit named exception below. Drafts only: nothing publishes automatically.</p>
+          <div style="display:flex;gap:6px;margin-top:0.8rem" role="tablist">
+            <button type="button" id="rd-tab-schedule" class="btn" style="flex:1">Make schedule</button>
+            <button type="button" id="rd-tab-rules" class="btn-secondary" style="flex:1">ACGME IM Rules</button>
+          </div>
+          <div id="rd-pane-rules" class="hidden">
+            <div class="sub-card" style="margin-top:0.8rem">
+              <h3 style="margin:0 0 0.4rem">ACGME IM Rules 🔒</h3>
+              <div id="rd-hard-list"><p class="muted">Loading…</p></div>
+            </div>
+          </div>
+          <div id="rd-pane-schedule">
+          <p style="font-size:0.92rem;color:var(--dim);margin:0.5rem 0 0">Weeks are per resident. Drafts only — nothing publishes automatically.</p>
           <div id="rd-error" class="alert alert-error hidden" role="alert" style="margin-top:0.8rem"></div>
           <div id="rd-counts" style="margin-top:0.8rem"></div>
           <div id="rd-group-warnings" style="margin-top:0.4rem"></div>
@@ -3073,8 +3084,6 @@
             <h4 style="margin:0.8rem 0 0.4rem">Program rules (plain words, one per line)</h4>
             <textarea id="rd-plain" rows="4" style="width:100%;padding:8px 12px;border:1px solid var(--border);border-radius:8px" placeholder="e.g. PGY-1: at least 18 weeks wards"></textarea>
             <div id="rd-conflicts" style="margin-top:0.5rem"></div>
-            <h4 style="margin:0.8rem 0 0.4rem">ACGME / ABIM rules (read-only) 🔒</h4>
-            <div id="rd-hard-list"><p class="muted">Loading…</p></div>
           </div>
 
           <div class="sub-card" style="margin-top:0.8rem">
@@ -3104,6 +3113,7 @@
             <div id="rd-notices" style="margin-top:0.6rem"></div>
             <div id="rd-af-preview-box" style="margin-top:0.6rem"></div>
             <div id="rd-af-drafts" style="margin-top:0.6rem;font-size:0.9rem;color:var(--dim)"></div>
+          </div>
           </div>
         </div>
       </div>
@@ -3165,12 +3175,45 @@
           }).join('');
           box.innerHTML = html;
         }
+        // Short lines only (Deepika, 2026-12-28: "Dont give too
+        // much info" + separate ACGME IM Rules tab).
+        var HARD_SHORT = {
+          'total-36': '36 months total',
+          'clinical-30': 'Clinical — min 30 months',
+          'outpatient-10': 'Outpatient — min 10 months',
+          'inpatient-10': 'Inpatient + Critical Care — min 10 months',
+          'icu-2-6': 'Critical Care — min 8 weeks, max 24 weeks total',
+          'subspecialties': 'Every IM subspecialty + Geriatrics, Palliative, Addiction, Emergency, Neurology',
+          'individualized-6': 'Individualized — min 6 months',
+          'night-float': 'Night Float — max 8 weeks / year, 16 total, 4 in a row',
+          'pgy1-caps': 'PGY-1 caps — 5 new/day, 8 in 48h, 10 ongoing',
+          'abim-direct-24': 'Direct patient care — min 24 months (12 in PGY-1)',
+          'abim-elective-3': 'Elective — max 12 weeks total · Vacation — max 12 weeks total',
+          'hours-80': '80-hour week · 1 day off in 7 · call every 3rd night max'
+        };
         function renderHard() {
           var box = $('rd-hard-list');
           if (!box) return;
           box.innerHTML = (data.hardRules || []).map(function (r) {
-            return '<p style="margin:0.3rem 0;font-size:0.92rem">🔒 ' + esc(r.text) + ' <span style="color:var(--dim)">(' + esc(r.source) + ')</span></p>';
+            return '<p style="margin:0.3rem 0;font-size:0.95rem;line-height:1.9">' + esc(HARD_SHORT[r.id] || r.text) + ' <span style="color:var(--dim);font-size:0.8rem">(' + esc(r.source) + ')</span></p>';
           }).join('');
+        }
+        function acgmeInfo(name) {
+          if (/night\s*float|^nf$/i.test(name)) return 'ACGME: maximum 8 weeks in any year and 16 weeks in 3 years, at most 4 weeks in a row. No ACGME minimum — the program sets the minimum.';
+          if (/icu|critical\s*care/i.test(name)) return 'ACGME: minimum 8 weeks and maximum 24 weeks in 3 years, and not only in PGY-1. No per-year ACGME minimum or maximum — the program sets those.';
+          if (/^vacation$/i.test(name.trim())) return 'ABIM: maximum 12 weeks of vacation/leave in 3 years. No minimum — the program sets it.';
+          if (/^elective$/i.test(name.trim())) return 'ABIM: maximum 12 weeks of other electives in 3 years. No minimum — the program sets it.';
+          if (/clinic/i.test(name)) return 'ACGME: at least 10 months outpatient in 3 years. Clinic weeks come from the clinic group cadence — no min/max here.';
+          if (/day\s*ward|ward/i.test(name)) return 'ACGME: inpatient + critical care together at least 10 months in 3 years. No ACGME min/max for this rotation alone — the program sets both.';
+          return 'No ACGME min/max weeks for this rotation — the program sets both. ACGME only asks for foundational experience in it.';
+        }
+        function showRdTab(rules) {
+          var sched = $('rd-pane-schedule'), pane = $('rd-pane-rules');
+          var bS = $('rd-tab-schedule'), bR = $('rd-tab-rules');
+          if (sched) sched.classList.toggle('hidden', !!rules);
+          if (pane) pane.classList.toggle('hidden', !rules);
+          if (bS) { bS.classList.toggle('btn', !rules); bS.classList.toggle('btn-secondary', !!rules); }
+          if (bR) { bR.classList.toggle('btn', !!rules); bR.classList.toggle('btn-secondary', !rules); }
         }
         function renderCounts() {
           var box = $('rd-counts');
@@ -3302,14 +3345,15 @@
               var cap = acgmeCap(name);
               var blRaw = data.blockLengths && (data.blockLengths[p + '|' + name] != null ? data.blockLengths[p + '|' + name] : data.blockLengths[name]);
               var bl = blRaw != null ? Number(blRaw) : 2;
-              html += '<tr><td style="padding:6px;border-bottom:1px solid var(--border)">' + esc(name) + '</td>' +
+              html += '<tr><td style="padding:6px;border-bottom:1px solid var(--border);white-space:nowrap">' + esc(name) + ' <button type="button" data-rd-info="' + esc(name) + '" aria-label="ACGME info for ' + esc(name) + '" title="ACGME info" style="border:0;background:none;color:#0e7c86;cursor:pointer;font-size:1rem;padding:2px 4px">ⓘ</button></td>' +
                 '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><select data-rd-bl="' + esc(name) + '" data-rd-bl-pgy="' + p + '" style="padding:0.3rem;border:1px solid var(--border);border-radius:6px">' +
                 [1, 2, 4].map(function (n) { return '<option value="' + n + '"' + (bl === n ? ' selected' : '') + '>' + n + 'w</option>'; }).join('') + '</select></td>' +
                 '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap">' +
                 '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="min" value="' + esc(cellVal(p, name, 'min')) + '" placeholder="min" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">–' +
                 '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="max" value="' + esc(cellVal(p, name, 'max')) + '" placeholder="max" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">' +
                 (cap ? '<div style="font-size:0.75rem;color:var(--dim)">' + esc(cap.label) + '</div>' : '') + '</td>' +
-                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap" data-rd-total-rot="' + esc(name) + '">–</td></tr>';
+                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap" data-rd-total-rot="' + esc(name) + '">–</td></tr>' +
+                '<tr data-rd-info-row="' + esc(name) + '" class="hidden"><td colspan="4" style="padding:8px 10px;border-bottom:1px solid var(--border);background:#f0fdfa;color:#101828;font-size:0.9rem;line-height:1.6"><strong>' + esc(name) + '</strong><br>' + esc(acgmeInfo(name)) + '</td></tr>';
             });
             html += '</tbody><tfoot>' +
               '<tr><td style="padding:6px;font-weight:700">Minimums total (must be ≤ ' + wl.left + ' weeks left)</td><td></td>' +
@@ -3321,6 +3365,16 @@
           wrap.innerHTML = html;
           wrap.querySelectorAll('input[data-rd-rot]').forEach(function (inp) {
             inp.addEventListener('input', updateTotals);
+          });
+          // ⓘ beside each shift type (Deepika, 2026-12-28): info
+          // only when clicked; click again hides it.
+          wrap.querySelectorAll('button[data-rd-info]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+              var row = btn.closest('tr').nextElementSibling;
+              var wasHidden = row && row.classList.contains('hidden');
+              wrap.querySelectorAll('tr[data-rd-info-row]').forEach(function (r) { r.classList.add('hidden'); });
+              if (row && wasHidden) row.classList.remove('hidden');
+            });
           });
           updateTotals();
         }
@@ -3592,6 +3646,7 @@
           // page too (Deepika, 2026-12-27: button did not open there).
           if (dlg && dlg.parentElement !== document.body) document.body.appendChild(dlg);
           if (dlg) { dlg.style.zIndex = '1200'; dlg.classList.remove('hidden'); }
+          showRdTab(false);
           if (!loaded) load();
           else { renderStoredNotices(); renderDrafts(); }
         }
@@ -3605,6 +3660,10 @@
         window.qsOpenResidencyDlg = openDlg;
         var closeBtn = $('rd-close');
         if (closeBtn) closeBtn.addEventListener('click', closeDlg);
+        var tabSched = $('rd-tab-schedule');
+        if (tabSched) tabSched.addEventListener('click', function () { showRdTab(false); });
+        var tabRules = $('rd-tab-rules');
+        if (tabRules) tabRules.addEventListener('click', function () { showRdTab(true); });
         var dlgEl = $('residency-dlg');
         if (dlgEl) dlgEl.addEventListener('click', function (ev) { if (ev.target === dlgEl) closeDlg(); });
         document.querySelectorAll('input[name="rd-mode"]').forEach(function (r) {
