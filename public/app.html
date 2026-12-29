@@ -2793,6 +2793,11 @@
         .rd-prev-note { margin-top: 8px; font-size: 0.9rem; color: #92400e; }
         html[data-theme="dark"] .rd-prev-note { color: #fbbf24; }
         .rd-prev-fill { margin-top: 8px; font-size: 0.88rem; color: var(--dim); }
+        .rd-prev-extra { border: 2px solid #0e7c86; border-radius: 12px; padding: 14px; margin-bottom: 12px; background: var(--surface); color: var(--text); box-sizing: border-box; max-width: 100%; }
+        .rd-prev-extra-q { font-weight: 700; font-size: 1rem; margin: 0 0 10px; }
+        .rd-prev-extra-opts { display: flex; flex-wrap: wrap; gap: 8px; }
+        .rd-prev-extra-opts button[disabled] { opacity: 0.55; cursor: not-allowed; }
+        .rd-prev-extra-why { font-size: 0.8rem; color: var(--dim); }
         .rd-msg-ok { color: #166534; }
         html[data-theme="dark"] .rd-msg-ok { color: #4ade80; }
         .rd-msg-err { color: #991b1b; }
@@ -3591,6 +3596,7 @@
             all.classList.toggle('btn-secondary', !allOn);
           }
         }
+        var extraChoices = {};
         function autofillBody() {
           return {
             startDate: ($('rd-start') || {}).value || '',
@@ -3599,6 +3605,7 @@
             years: selectedYears.slice(),
             rotations: mode() === 'rotations' ? gatherFillRotations() : [],
             rotationSpecs: [],
+            extraChoices: extraChoices,
           };
         }
         function load() {
@@ -3816,6 +3823,22 @@
             (body.mode === 'blocks' ? 'Filling the blocks' : 'Filling rotations' +
               ((body.rotations && body.rotations.length) ? ': ' + body.rotations.join(', ') : ''));
           var html = '<p class="rd-prev-heading">' + esc(heading) + '</p>';
+          // Extra-week question, in Preview only (Deepika,
+          // 2026-12-28): she chooses, never auto Day Ward.
+          (d.extraQuestions || []).forEach(function (q) {
+            html += '<div class="rd-prev-extra"><p class="rd-prev-extra-q">' +
+              esc(q.residentCount + ' resident' + (q.residentCount === 1 ? ' has' : 's have') + ' ' +
+                q.weeks + ' extra week' + (q.weeks === 1 ? '' : 's') + '. Where should ' +
+                (q.weeks === 1 ? 'it' : 'they') + ' go?') + '</p>' +
+              '<div class="rd-prev-extra-opts">' +
+              (q.options || []).map(function (o) {
+                return '<button type="button" class="btn-secondary" data-rd-extra-year="' + q.year +
+                  '" data-rd-extra-weeks="' + q.weeks + '" data-rd-extra-rot="' + esc(o.rotation) + '"' +
+                  (o.disabled ? ' disabled' : '') + '>' + esc(o.rotation) +
+                  (o.disabled && o.reason ? ' <span class="rd-prev-extra-why">(' + esc(o.reason) + ')</span>' : '') +
+                  '</button>';
+              }).join('') + '</div></div>';
+          });
           // Flatten resident-years for the years in this run.
           var rows = [];
           (d.residents || []).forEach(function (res) {
@@ -3954,8 +3977,7 @@
           });
           return html;
         }
-        var previewBtn = $('rd-af-preview');
-        if (previewBtn) previewBtn.addEventListener('click', function () {
+        function runPreview() {
           var msg = $('rd-af-msg'); var prev = $('rd-af-preview-box'); var applyBtn = $('rd-af-apply');
           if (msg) msg.textContent = 'Building preview…';
           if (prev) prev.innerHTML = '';
@@ -3981,9 +4003,24 @@
                 ((d.yearsSkipped && d.yearsSkipped.length) ? '<br><span class="rd-msg-err">⚠ ' + d.yearsSkipped.map(function (y) { return esc(y.reason); }).join(' ') + '</span>' : '');
             }
             renderNotices(d.notices || []);
-            if (applyBtn) applyBtn.disabled = false;
+            var needsChoice = !!(d.extraQuestions && d.extraQuestions.length);
+            if (needsChoice && msg) msg.innerHTML = '<strong>Preview needs your choice below.</strong>';
+            if (applyBtn) applyBtn.disabled = needsChoice;
             if (prev) prev.innerHTML = renderPreviewSummary(d, body);
           }).catch(function () { if (msg) msg.textContent = 'Autofill preview failed — try again.'; });
+        }
+        var previewBtn = $('rd-af-preview');
+        if (previewBtn) previewBtn.addEventListener('click', function () {
+          extraChoices = {};
+          runPreview();
+        });
+        var prevBox = $('rd-af-preview-box');
+        if (prevBox) prevBox.addEventListener('click', function (ev) {
+          var b = ev.target.closest ? ev.target.closest('button[data-rd-extra-rot]') : null;
+          if (!b || b.disabled) return;
+          extraChoices[b.getAttribute('data-rd-extra-year') + '|' + b.getAttribute('data-rd-extra-weeks')] =
+            b.getAttribute('data-rd-extra-rot');
+          runPreview();
         });
         var applyBtn = $('rd-af-apply');
         if (applyBtn) applyBtn.addEventListener('click', function () {

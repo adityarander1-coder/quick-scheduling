@@ -268,6 +268,8 @@ async function buildPreview(
     years: number[];
     rotations?: string[];
     rotationSpecs?: RotationFillSpec[];
+    /** Her Preview extra-week choices, keyed "year|weeks" -> rotation. */
+    extraChoices?: Record<string, string>;
   },
 ): Promise<{
   ok: boolean;
@@ -283,6 +285,9 @@ async function buildPreview(
   residentCounts: Record<string, number>;
   yearsBuilt: number[];
   yearsSkipped: { year: number; reason: string }[];
+  /** Extra-week questions for Preview only (Deepika, 2026-12-28). */
+  extraQuestions: { year: number; weeks: number; residentCount: number; names: string[];
+    options: { rotation: string; disabled: boolean; reason?: string }[] }[];
 }> {
   const rules = await loadProgramRules(companyId);
   const failures: string[] = [];
@@ -290,7 +295,7 @@ async function buildPreview(
   const warnings: string[] = [];
   const residents = await companyResidents(companyId);
   let residentCounts = countResidentsByPgy(residents);
-  const empty = { ok: false, failures, plans: [] as ResidentPlan[], allResidents: [] as { userId: string; name: string; startPgy: string; clinicGroup: ResidentPlan['clinicGroup']; yearsBuiltFor: number[] }[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[] };
+  const empty = { ok: false, failures, plans: [] as ResidentPlan[], allResidents: [] as { userId: string; name: string; startPgy: string; clinicGroup: ResidentPlan['clinicGroup']; yearsBuiltFor: number[] }[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[], extraQuestions: [] as { year: number; weeks: number; residentCount: number; names: string[]; options: { rotation: string; disabled: boolean; reason?: string }[] }[] };
   if (!residents.length) {
     failures.push('No residents with a PGY-1, PGY-2 or PGY-3 job role were found — add residents with PGY job roles first.');
     return empty;
@@ -497,10 +502,11 @@ async function buildPreview(
   };
 
   const plans: ResidentPlan[] = [];
-  // Extra weeks above program maximums, grouped for one short
-  // notice per rotation/extra/clinic-count instead of per-resident
-  // spam (Deepika, 2026-12-28: clinic weeks differ per resident).
+  // Extra weeks she chose in Preview, grouped for one short
+  // notice per rotation/extra/clinic-count (Deepika, 2026-12-28).
   const overflowGroups = new Map<string, { year: number; rotation: string; extra: number; max: number; clinicCount: number; names: string[] }>();
+  const extraQuestionGroups = new Map<string, { year: number; weeks: number; names: string[];
+    options: Map<string, { rotation: string; disabled: boolean; reason?: string }> }>();
   const planByResident = new Map<string, ResidentPlan>();
   const getPlan = (r: any): ResidentPlan => {
     const uid = String(r.id);
@@ -752,7 +758,7 @@ async function buildPreview(
           if (selected.has(rot.toLowerCase())) futureMins[rot] = (futureMins[rot] || 0) + asRange(cell).min;
         }
       }
-      let filled: { counts: Record<string, number>; clinicCount: number; fill: FillChoice[]; flags: string[]; overflow: { rotation: string; extra: number; max: number; clinicCount: number }[] };
+      let filled: Awaited<ReturnType<typeof fillYearRanges>>;
       try {
         filled = fillYearRanges({
           mins, maxes,
@@ -762,6 +768,9 @@ async function buildPreview(
           futureMins, futureClinicMin,
           lockedCounts: locked.counts, lockedTotal: locked.total,
           blockLengths: rules.blockLengths || {}, pgy,
+          extraChoices: Object.fromEntries(Object.entries(opts.extraChoices || {})
+            .filter(([k]) => k.startsWith(`${academicYear}|`))
+            .map(([k, v]) => [k.slice(String(academicYear).length + 1), v])),
         });
       } catch (e: any) {
         const f = e as FillFailure & Error;
@@ -773,6 +782,21 @@ async function buildPreview(
         if (f?.unmet) for (const u of f.unmet) notices.push({ kind: 'unmet-minimum', residentName: plan.name, year: academicYear, message: `${plan.name}: ${u}` });
         if (f?.emptyWeeks) notices.push({ kind: 'empty-weeks', residentName: plan.name, year: academicYear, message: `${plan.name}: ${f.emptyWeeks} week${f.emptyWeeks === 1 ? '' : 's'} were left empty — no rotation had room left to fill them.` });
         if (f?.overMax) for (const o of f.overMax) notices.push({ kind: 'over-max', residentName: plan.name, rotation: o.rotation, year: academicYear, message: `${plan.name}: "${o.rotation}" already has ${o.locked} filled weeks — above its maximum of ${o.max}. Lower the maximum or clear those filled weeks.` });
+        continue;
+      }
+      if (filled.pendingExtra) {
+        // Preview asks where the extra weeks go (Deepika,
+        // 2026-12-28) — this resident-year is not built until she
+        // chooses; grouped by year + extra-week count.
+        const key = `${academicYear}|${filled.pendingExtra.weeks}`;
+        let g = extraQuestionGroups.get(key);
+        if (!g) { g = { year: academicYear, weeks: filled.pendingExtra.weeks, names: [], options: new Map() }; extraQuestionGroups.set(key, g); }
+        g.names.push(plan.name);
+        for (const o of filled.pendingExtra.options) {
+          const prev = g.options.get(o.rotation);
+          if (!prev) g.options.set(o.rotation, { ...o });
+          else if (o.disabled && !prev.disabled) { prev.disabled = true; prev.reason = o.reason; }
+        }
         continue;
       }
       // Total counts for this year = filler counts + locked weeks +
@@ -840,7 +864,7 @@ async function buildPreview(
   for (const g of overflowGroups.values()) {
     notices.push({
       kind: 'over-max', rotation: g.rotation, year: g.year,
-      message: `${g.names.join(', ')} (${g.names.length} resident${g.names.length === 1 ? '' : 's'}, clinic ${g.clinicCount} weeks): ${g.rotation} +${g.extra} extra week${g.extra === 1 ? '' : 's'} above its maximum of ${g.max} — clinic weeks differ per resident, filled so no week is empty.`,
+      message: `${g.names.join(', ')} (${g.names.length} resident${g.names.length === 1 ? '' : 's'}, clinic ${g.clinicCount} weeks): ${g.rotation} +${g.extra} extra week${g.extra === 1 ? '' : 's'} above its maximum of ${g.max} — you chose it in Preview.`,
     });
   }
 
@@ -880,11 +904,19 @@ async function buildPreview(
     }
   };
   dedupeNotices();
+  const extraQuestions = [...extraQuestionGroups.values()]
+    .sort((a, b) => a.year - b.year || a.weeks - b.weeks)
+    .map((g) => ({ year: g.year, weeks: g.weeks, residentCount: g.names.length, names: g.names,
+      options: [...g.options.values()] }));
   const yearsBuilt = [...new Set(plans.flatMap((p) => p.years.map((y) => y.academicYear)))].sort();
+  if (!plans.some((p) => p.years.length) && extraQuestions.length && !failures.length) {
+    // Nothing built yet only because Preview must ask first.
+    return { ok: true, failures: [], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: [] as number[] })), notices, warnings, residents, residentCounts, yearsBuilt: [...new Set(extraQuestions.map((q) => q.year))], yearsSkipped, extraQuestions };
+  }
   if (!plans.some((p) => p.years.length)) {
     // Nothing could be built at all — the run failed, not just
     // flagged. The notices already name what was not possible.
-    return { ok: false, failures: failures.length ? failures : ['Nothing could be built — see the notices for what was not possible.'], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: [], yearsSkipped };
+    return { ok: false, failures: failures.length ? failures : ['Nothing could be built — see the notices for what was not possible.'], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: [], yearsSkipped, extraQuestions };
   }
   // The 3-year picture (Deepika, 2026-12-10 — the three yearly
   // schedules together): caps (ICU 6 months, night float 4 months
@@ -927,7 +959,7 @@ async function buildPreview(
   dedupeNotices();
   const finalYearsBuilt = [...new Set(plans.flatMap((p) => p.years.map((y) => y.academicYear)))].sort();
   const keptPlans = plans.filter((p) => p.years.length);
-  return { ok: true, failures: [], plans: keptPlans, allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped };
+  return { ok: true, failures: [], plans: keptPlans, allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped, extraQuestions };
 }
 
 /** Place clinic for an ungrouped resident from a spec (dates + weeks).
@@ -1232,6 +1264,7 @@ router.post('/check-conflicts', requireRole('owner', 'scheduler'), async (req: R
 function parseAutofillBody(req: Request): { ok: boolean; error?: string; opts?: {
   startDate: string; endDate: string; mode: 'rotations' | 'blocks';
   years: number[]; rotations: string[]; rotationSpecs: RotationFillSpec[];
+  extraChoices: Record<string, string>;
 } } {
   const startDate = String(req.body?.startDate || '');
   const endDate = String(req.body?.endDate || '');
@@ -1268,7 +1301,13 @@ function parseAutofillBody(req: Request): { ok: boolean; error?: string; opts?: 
       rotationSpecs.push(spec);
     }
   }
-  return { ok: true, opts: { startDate, endDate, mode, years, rotations, rotationSpecs } };
+  const extraChoices: Record<string, string> = {};
+  if (req.body?.extraChoices && typeof req.body.extraChoices === 'object') {
+    for (const [k, v] of Object.entries(req.body.extraChoices)) {
+      if (/^[123]\|\d{1,2}$/.test(k) && typeof v === 'string' && v.trim()) extraChoices[k] = v.trim();
+    }
+  }
+  return { ok: true, opts: { startDate, endDate, mode, years, rotations, rotationSpecs, extraChoices } };
 }
 
 function previewResponse(result: Awaited<ReturnType<typeof buildPreview>>) {
@@ -1281,6 +1320,7 @@ function previewResponse(result: Awaited<ReturnType<typeof buildPreview>>) {
     allResidents: result.allResidents,
     residentCounts: result.residentCounts,
     notices: result.notices,
+    extraQuestions: result.extraQuestions,
     // Maximum-above-ACGME-maximum notifications ride along with the
     // preview (they do not block the run).
     warnings: result.warnings,
@@ -1335,6 +1375,11 @@ router.post('/autofill/apply', requireRole('owner', 'scheduler'), async (req: Re
     const result = await buildPreview(companyId, parsed.opts);
     if (!result.ok) {
       res.status(400).json({ ok: false, failures: result.failures, notices: result.notices, warnings: result.warnings, yearsSkipped: result.yearsSkipped });
+      return;
+    }
+    if (result.extraQuestions.length) {
+      // She chooses extra weeks in Preview first (Deepika, 2026-12-28).
+      res.status(400).json({ ok: false, failures: ['Choose where the extra weeks go in Preview first.'], notices: result.notices, warnings: result.warnings, yearsSkipped: result.yearsSkipped, extraQuestions: result.extraQuestions });
       return;
     }
     const mode = parsed.opts.mode;

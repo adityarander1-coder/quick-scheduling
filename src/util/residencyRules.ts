@@ -1068,7 +1068,11 @@ export function fillYearRanges(args: {
   blockLengths?: Record<string, number>;
   /** PGY whose year table this is — block lengths are per year. */
   pgy?: string;
-}): { counts: Record<string, number>; clinicCount: number; fill: FillChoice[]; flags: string[]; overflow: { rotation: string; extra: number; max: number; clinicCount: number }[] } {
+  /** Her Preview choice for extra weeks, keyed by extra-week count
+   * (Deepika, 2026-12-28: Preview asks, she chooses — never auto). */
+  extraChoices?: Record<string, string>;
+}): { counts: Record<string, number>; clinicCount: number; fill: FillChoice[]; flags: string[]; overflow: { rotation: string; extra: number; max: number; clinicCount: number }[];
+  pendingExtra?: { weeks: number; clinicCount: number; options: { rotation: string; disabled: boolean; reason?: string }[] } } {
   const { mins, maxes, academicYear, savedOther, futureMins } = args;
   const clinicName = 'Clinic';
   const blockLengths = args.blockLengths || {};
@@ -1300,52 +1304,49 @@ export function fillYearRanges(args: {
       }
     }
   }
-  // (3) No empty weeks (Deepika, 2026-12-28): clinic weeks differ
-  // per resident (groups land 10 or 11 in the year, ungrouped 0),
-  // so an exact table totalling 41 leaves 1 or 11 weeks empty for
-  // most residents — Preview built only 6/17. Fill every remaining
-  // week anyway, exceeding the PROGRAM maximum only as needed,
-  // preferring Day Ward / general rotations, 4-week chunks first,
-  // round-robin so 11 extra weeks distribute (4+4+3) instead of
-  // piling onto one rotation. ACGME hard caps still bind: night
-  // float 8/yr + 16 total, critical care 24 total, vacation/
-  // elective 12 total — extra weeks never cross them. Each extra
-  // is reported in `overflow` so the caller can notice it grouped.
+  // (3) Extra weeks are HER choice in Preview (Deepika,
+  // 2026-12-28: "preview asks and give option to fix it", "I would
+  // like to choose it" — not auto Day Ward). Clinic weeks differ
+  // per resident (groups land 10 or 11), so an exact table
+  // totalling 41 leaves 1 week over for clinic-10 residents.
+  // Without her choice, return pendingExtra: the question +
+  // options (ACGME caps disable an option, with the reason).
+  // With her choice, all extra weeks go to that one rotation,
+  // exceeding the program maximum only as needed; ACGME hard
+  // caps still bind (NF 8/yr + 16 total, CC 24 total,
+  // vacation/elective 12 total).
   const overflow: { rotation: string; extra: number; max: number; clinicCount: number }[] = [];
+  let pendingExtra: { weeks: number; clinicCount: number; options: { rotation: string; disabled: boolean; reason?: string }[] } | undefined;
   if (remaining() > 0) {
+    const weeks = remaining();
     const acgmeRoom = (rot: string): number => {
-      let room = remaining();
+      let room = weeks;
       if (isIcuRotation(rot)) room = Math.min(room, icuHeadroom - sum(isIcuRotation, counts) - sum(isIcuRotation, lockedCounts));
       if (isNightFloatRotation(rot)) room = Math.min(room, 8 - sum(isNightFloatRotation, counts) - sum(isNightFloatRotation, lockedCounts), nfHeadroom - sum(isNightFloatRotation, counts) - sum(isNightFloatRotation, lockedCounts));
       if (isVacationRotation(rot)) room = Math.min(room, 12 - sum(isVacationRotation, savedOther) - sum(isVacationRotation, counts) - sum(isVacationRotation, lockedCounts));
       if (isElectiveRotation(rot)) room = Math.min(room, 12 - sum(isElectiveRotation, savedOther) - sum(isElectiveRotation, counts) - sum(isElectiveRotation, lockedCounts));
       return Math.max(0, room);
     };
-    // Day Ward / general first; critical care and night float only
-    // when nothing general can take the weeks (their exact weeks,
-    // e.g. Critical Care 7 = 4+3, stay untouched).
-    const overflowRank = (r: string): number => {
-      if (/ward|inpatient|hospitalist/i.test(r)) return 0;
-      if (isVacationRotation(r) || isElectiveRotation(r)) return 90;
-      if (isIcuRotation(r) || isNightFloatRotation(r)) return 50;
-      return 10;
+    const capReason = (rot: string): string | undefined => {
+      if (isNightFloatRotation(rot)) return 'ACGME max 8/year, 16 total';
+      if (isIcuRotation(rot)) return 'ACGME max 24 total';
+      if (isVacationRotation(rot) || isElectiveRotation(rot)) return 'ACGME max 12 total';
+      return undefined;
     };
-    const cands = Object.keys(counts).sort((a, b) =>
-      overflowRank(a) - overflowRank(b) || (effMaxes[b] ?? 0) - (effMaxes[a] ?? 0) || a.localeCompare(b));
-    let progress = true;
-    while (remaining() > 0 && progress) {
-      progress = false;
-      for (const rot of cands) {
-        if (remaining() <= 0) break;
-        const take = Math.min(4, remaining(), acgmeRoom(rot));
-        if (take <= 0) continue;
-        counts[rot] = (counts[rot] ?? 0) + take;
-        reasons[rot] = 'extra — clinic weeks differ';
-        const existing = overflow.find((o) => o.rotation === rot);
-        if (existing) existing.extra += take;
-        else overflow.push({ rotation: rot, extra: take, max: effMaxes[rot] ?? 52, clinicCount });
-        progress = true;
-      }
+    const options = Object.keys(counts).map((rot) => {
+      const room = acgmeRoom(rot);
+      return room >= weeks
+        ? { rotation: rot, disabled: false }
+        : { rotation: rot, disabled: true, reason: capReason(rot) || 'no room' };
+    });
+    const chosen = args.extraChoices?.[String(weeks)];
+    const chosenOpt = chosen ? options.find((o) => o.rotation.toLowerCase() === chosen.toLowerCase()) : undefined;
+    if (chosenOpt && !chosenOpt.disabled) {
+      counts[chosenOpt.rotation] = (counts[chosenOpt.rotation] ?? 0) + weeks;
+      reasons[chosenOpt.rotation] = 'extra — you chose it in Preview';
+      overflow.push({ rotation: chosenOpt.rotation, extra: weeks, max: effMaxes[chosenOpt.rotation] ?? 52, clinicCount });
+    } else {
+      pendingExtra = { weeks, clinicCount, options };
     }
   }
   // The year must end at exactly 52 weeks: every minimum met,
@@ -1380,7 +1381,7 @@ export function fillYearRanges(args: {
   if (vacTotal > 12) unmet.push(`Vacation is ${vacTotal} weeks across the 3 years — at most 3 months (12 weeks) is allowed (ABIM Dec 2025).`);
   const elecTotal = sum(isElectiveRotation, counts) + sum(isElectiveRotation, lockedCounts) + sum(isElectiveRotation, savedOther);
   if (elecTotal > 12) unmet.push(`Elective is ${elecTotal} weeks across the 3 years — at most 3 months (12 weeks) of other electives is allowed (ABIM Dec 2025).`);
-  const emptyWeeks = remaining();
+  const emptyWeeks = pendingExtra ? 0 : remaining();
   if (unmet.length || emptyWeeks > 0) {
     const bits: string[] = [...unmet];
     if (emptyWeeks > 0) bits.push(`${emptyWeeks} week${emptyWeeks === 1 ? '' : 's'} were left empty — every rotation is at its ACGME maximum (night float 8/year and 16 total, critical care 24 total, vacation/elective 12 total), so no rotation may take them.`);
@@ -1403,7 +1404,7 @@ export function fillYearRanges(args: {
   }
   fill.push({ rotation: clinicName, min: args.clinicMin, max: args.clinicMax, final: clinicCount, added: clinicCount - args.clinicMin, reason: reasons[clinicName] || 'minimum' });
   fill.sort((a, b) => rank(a.rotation) - rank(b.rotation) || a.rotation.localeCompare(b.rotation));
-  return { counts, clinicCount, fill, flags, overflow };
+  return { counts, clinicCount, fill, flags, overflow, pendingExtra };
 }
 
 /** One-paragraph summary of the saved rules for the AI planner context (same-brain: every door). */
