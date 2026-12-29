@@ -113,7 +113,7 @@ interface ResidentPlan {
   userId: string;
   name: string;
   startPgy: string;
-  clinicGroup: { id: string; name: string; cadenceWeeks: number | null } | null;
+  clinicGroup: { id: string; name: string; cadenceWeeks: number | null; clinicWeeks?: number } | null;
   years: {
     academicYear: number;
     pgy: string;
@@ -520,7 +520,12 @@ async function buildPreview(
     if (!p) {
       p = {
         userId: uid, name: String(r.name), startPgy: pgyOfJobRole(r.jobRoleName)!,
-        clinicGroup: (() => { const g = groupOf(uid); return g ? { id: g.id, name: g.name, cadenceWeeks: g.cadenceWeeks ?? null } : null; })(),
+        clinicGroup: (() => { const g = groupOf(uid); return g ? { id: g.id, name: g.name, cadenceWeeks: g.cadenceWeeks ?? null,
+          // Clinic weeks from the group's cadence in this run's
+          // first year — shown on Preview cards even before a
+          // resident is built (extra-week question pending), never
+          // "No clinic weeks" for a full-year group (2026-12-28).
+          clinicWeeks: clinicPositionsForResident(g, yearStartOf(yearsToBuild[0])).positions.length } : null; })(),
         years: [], totalCounts: {},
       };
       planByResident.set(uid, p);
@@ -538,7 +543,8 @@ async function buildPreview(
   const finalizeBlockJobs = (academicYear: number): void => {
     if (!blockJobs.length) return;
     const jobs = blockJobs; blockJobs = [];
-    const rotations = [...new Set(jobs.flatMap((j) => Object.keys(j.filled.counts).filter((r) => j.filled.counts[r] > 0)))];
+    const rotations = [...new Set(jobs.flatMap((j) => [...Object.keys(j.filled.counts), ...Object.keys(j.locked.counts)]
+      .filter((r) => (j.filled.counts[r] || 0) + (j.locked.counts[r] || 0) > 0)))];
     const capacities: Record<string, number> = {};
     for (const rot of rotations) {
       let cap = Infinity;
@@ -550,7 +556,13 @@ async function buildPreview(
       capacities[rot] = cap;
     }
     const assigned = assignStaggered(
-      jobs.map((j) => ({ key: j.uid, counts: j.filled.counts, clinicPositions: j.clinicPositions, locked: j.locked.weekMap, pgy: j.pgy })),
+      // Locked rotation counts are placed too, re-staggered: their
+      // old positions (everyone at once) are not fixed.
+      jobs.map((j) => {
+        const counts: Record<string, number> = { ...j.filled.counts };
+        for (const [rot, n] of Object.entries(j.locked.counts)) counts[rot] = (counts[rot] || 0) + n;
+        return { key: j.uid, counts, clinicPositions: j.clinicPositions, locked: new Map<number, string>(), pgy: j.pgy };
+      }),
       capacities, clinicName, rules.blockLengths || {});
     if ('failedRotation' in assigned) {
       const rot = assigned.failedRotation;
@@ -787,10 +799,28 @@ async function buildPreview(
       }
 
       if (emptyPgys.has(pgy)) continue; // no min/max chosen — nothing drafted for this PGY
-      // Filling the blocks: the min/max rules fill the blocks. Weeks
-      // already filled by Filling rotations are LOCKED — blocks skip
-      // them entirely and never overwrite them.
-      const locked = await loadLockedYear(companyId, uid, academicYear, yearStart, ['rotation', 'clinic']);
+      // Filling the blocks: the min/max rules fill the whole year.
+      // Clinic weeks come from the clinic group's cadence ONLY —
+      // regardless of any clinic draft or published clinic shifts
+      // (Deepika, 2026-12-28: full-year groups every 5th week were
+      // counted as 2-3 clinic weeks because an earlier Filling
+      // rotations draft locked most weeks, so Preview asked for
+      // 8-9 extra weeks and cards said "No clinic weeks").
+      // Rotation drafts already saved still COUNT toward min/max,
+      // but their positions are not fixed: blocks re-staggers the
+      // whole year inside residents/week (the rotations draft had
+      // everyone on the same rotation the same weeks). Blocks
+      // apply replaces that year's rotation/clinic/block drafts.
+      const lockedRaw = await loadLockedYear(companyId, uid, academicYear, yearStart, ['rotation', 'clinic']);
+      const lockedCounts: Record<string, number> = {};
+      for (const [rot, n] of Object.entries(lockedRaw.counts)) {
+        if (rot === clinicName || isClinicRotation(rot)) continue; // clinic from group, never draft
+        lockedCounts[rot] = n;
+      }
+      const locked: LockedYear = {
+        weekMap: new Map(), counts: lockedCounts,
+        total: Object.values(lockedCounts).reduce((sum, n) => sum + n, 0),
+      };
       const yearRanges: Record<string, Range> = {};
       for (const [rot, cell] of Object.entries(rules.weeks[pgy] || {})) {
         if (selected.has(rot.toLowerCase())) yearRanges[rot] = asRange(cell);
@@ -815,18 +845,12 @@ async function buildPreview(
           continue;
         }
         const { positions, skippedOutOfWindow } = clinicPositionsForResident(myGroup, yearStart);
-        // Clinic weeks already locked (e.g. from an earlier Filling
-        // rotations run) count toward this year's cadence: only the
-        // shortfall vs the cadence count is still to place, at
-        // cadence positions not already locked. Placing the full
-        // cadence on top of locked clinic weeks would double-count
-        // clinic (a resident with 14 locked clinic weeks and a
-        // 10-week cadence ended up with 21).
-        const lockedClinic = locked.counts[clinicName] || 0;
-        const shortfall = Math.max(0, positions.length - lockedClinic);
-        const placeablePositions = positions.filter((pos) => !locked.weekMap.has(pos)).slice(0, shortfall);
-        clinicPositions = placeablePositions;
-        clinicFixed = placeablePositions.length;
+        // Full cadence count from the group (10 or 11 for full-year
+        // every-5th-week groups), whatever drafts/published shifts
+        // exist. Extra weeks are then 52 - table - clinic: 1 for
+        // clinic 10, 0 for clinic 11 (Deepika, 2026-12-28).
+        clinicPositions = positions;
+        clinicFixed = positions.length;
         clinicMin = clinicFixed;
         clinicMax = clinicFixed;
         if (skippedOutOfWindow > 0) {
@@ -1443,8 +1467,11 @@ router.post('/autofill/apply', requireRole('owner', 'scheduler'), async (req: Re
             [companyId, year],
           );
         } else {
+          // Blocks rebuilds the whole year staggered, clinic from
+          // the group cadence: it replaces that year's rotation,
+          // clinic and block drafts (never published shifts).
           await tx.query(
-            `DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2 AND status = 'draft' AND source = 'block'`,
+            `DELETE FROM residency_draft_blocks WHERE company_id = $1 AND academic_year = $2 AND status = 'draft' AND source IN ('block','rotation','clinic')`,
             [companyId, year],
           );
         }
@@ -1453,11 +1480,9 @@ router.post('/autofill/apply', requireRole('owner', 'scheduler'), async (req: Re
       for (const p of result.plans) {
         for (const y of p.years) {
           for (const b of y.blocks) {
-            // Blocks apply: locked rotation/clinic weeks are already
-            // stored as drafts — re-inserting them duplicated clinic
-            // rows on every blocks fill. Only new block/clinic-shortfall
-            // blocks are written.
-            if (mode === 'blocks' && b.source === 'rotation') continue;
+            // Blocks apply replaced the year's drafts above, so
+            // every preview block is written fresh (source block or
+            // clinic); nothing is skipped or duplicated.
             await tx.query(
               `INSERT INTO residency_draft_blocks
                (company_id, user_id, rotation_name, pgy, start_date, end_date, weeks, academic_year, source, status)

@@ -3872,10 +3872,14 @@
               })) {
                 html += '<p class="rd-prev-none">No clinic groups for ' + esc(pgy) + ' in this run.</p>';
               }
-              var groupCard = function (title, grows, cadenceWeeks, unbuiltNames) {
+              var groupCard = function (title, grows, cadenceWeeks, unbuiltNames, clinicWeeksEach) {
                 var perResident = grows.map(function (r) {
                   return rdClinicBlocks(r.y).reduce(function (s, b) { return s + (b.weeks || 0); }, 0);
                 });
+                // Not built yet (extra-week question pending): clinic
+                // weeks still come from the group's cadence — never
+                // "No clinic weeks" for a full-year group.
+                if (!perResident.length && clinicWeeksEach) perResident = [clinicWeeksEach];
                 var lo = perResident.length ? Math.min.apply(null, perResident) : 0, hi = perResident.length ? Math.max.apply(null, perResident) : 0;
                 var pill = hi === 0 ? 'No clinic weeks'
                   : 'Clinic ' + (lo === hi ? hi : lo + '–' + hi) + ' week' + (hi === 1 ? '' : 's') + ' each';
@@ -3896,7 +3900,7 @@
                 var unbuiltNames = unbuiltHere.filter(function (a) {
                   return a.clinicGroup && String(a.clinicGroup.id) === String(g.group.id);
                 }).map(function (a) { return a.name; });
-                html += groupCard(g.group.name, g.rows, g.group.cadenceWeeks, unbuiltNames);
+                html += groupCard(g.group.name, g.rows, g.group.cadenceWeeks, unbuiltNames, g.group.clinicWeeks);
               });
               // Groups whose members could not be built at all still show.
               var shownGroupIds = {};
@@ -3908,7 +3912,7 @@
                   unbuiltGroups[ugIndex[a.clinicGroup.id]].names.push(a.name);
                 }
               });
-              unbuiltGroups.forEach(function (g) { html += groupCard(g.group.name, [], g.group.cadenceWeeks, g.names); });
+              unbuiltGroups.forEach(function (g) { html += groupCard(g.group.name, [], g.group.cadenceWeeks, g.names, g.group.clinicWeeks); });
               var ungroupedNames = unbuiltHere.filter(function (a) { return !a.clinicGroup; }).map(function (a) { return a.name; });
               if (ungrouped.length || ungroupedNames.length) {
                 html += groupCard('Not in a clinic group', ungrouped, null, ungroupedNames);
