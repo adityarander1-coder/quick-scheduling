@@ -91,6 +91,18 @@ export function isClinicRotation(name: string): boolean {
 export function isElectiveRotation(name: string): boolean {
   return /^elective$/i.test(name.trim());
 }
+/** ACGME/ABIM per-year maximum shown prefilled in the rules box
+ * (Deepika, 2026-12-28), or null where the rulebook sets no cap.
+ * Total-only caps are distributed evenly (Critical Care 24 total
+ * shown as 8/yr; vacation/elective 12 total as 4/yr). A saved max
+ * equal to this cap alone does not make a year "chosen". */
+export function acgmePerYearCap(name: string): number | null {
+  if (isNightFloatRotation(name)) return 8;
+  if (isIcuRotation(name)) return 8;
+  if (isVacationRotation(name) || isElectiveRotation(name)) return 4;
+  return null;
+}
+
 export function isVacationRotation(name: string): boolean {
   return /^vacation$/i.test(name.trim());
 }
@@ -350,9 +362,30 @@ export function effectiveYearRanges(
 /** Block length for a rotation: 1, 2 or 4 weeks per block
  * (Deepika, 2026-12-10 — some rotations are preferably filled in
  * 4-week blocks). Anything else falls back to 2. */
-export function blockLengthOf(blockLengths: Record<string, number> | undefined, rotation: string): number {
-  const n = Number(blockLengths?.[rotation]);
+export function blockLengthOf(blockLengths: Record<string, number> | undefined, rotation: string, pgy?: string): number {
+  // Block length is per year table (Deepika, 2026-12-28): the Year 1
+  // table showed 4w while Preview used 2-week blocks, because one
+  // shared select per rotation was rendered in all three year tables
+  // and gathering kept the LAST table's value. Keys are "PGY-N|Rotation"
+  // now; a plain rotation key (saved before) still applies to all years.
+  const n = Number((pgy ? blockLengths?.[`${pgy}|${rotation}`] : undefined) ?? blockLengths?.[rotation]);
   return n === 1 || n === 2 || n === 4 ? n : 2;
+}
+
+/** Chunk sizes for `total` weeks at block length `len`, preferring
+ * 4-week blocks where possible (Deepika, 2026-12-28: "use 4 weeks
+ * blocks where possible"): 12 at 4 = 4+4+4, 7 at 4 = 4+3 (prefer 4, then 3, then 2, then 1),
+ * 7 at 2 = 2+2+2+1. A rotation set to 2-week blocks stays 2. */
+export function chunkSizes(total: number, len: number): number[] {
+  const sizes: number[] = [];
+  let left = Math.max(0, Math.floor(total));
+  const allowed = [4, 3, 2, 1].filter((n) => n <= len);
+  while (left > 0) {
+    const take = allowed.find((n) => n <= left) || 1;
+    sizes.push(take);
+    left -= take;
+  }
+  return sizes;
 }
 
 /** Deal one year's rotation weeks into chunks, round-robin across
@@ -362,6 +395,7 @@ export function blockLengthOf(blockLengths: Record<string, number> | undefined, 
 export function dealChunks(
   yearWeeks: Record<string, number>,
   blockLengths?: Record<string, number>,
+  pgy?: string,
 ): { rotation: string; weeks: number }[] {
   const order = Object.keys(yearWeeks).filter((r) => (Number(yearWeeks[r]) || 0) > 0);
   // Stable order: wards first, then ICU, night float, clinic, the rest
@@ -378,12 +412,9 @@ export function dealChunks(
   order.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
   const chunksByRot: { rotation: string; weeks: number }[][] = order.map((rot) => {
     const chunks: { rotation: string; weeks: number }[] = [];
-    const len = blockLengthOf(blockLengths, rot);
-    let left = Number(yearWeeks[rot]) || 0;
-    while (left > 0) {
-      const take = Math.min(len, left);
+    const len = blockLengthOf(blockLengths, rot, pgy);
+    for (const take of chunkSizes(Number(yearWeeks[rot]) || 0, len)) {
       chunks.push({ rotation: rot, weeks: take });
-      left -= take;
     }
     return chunks;
   });
@@ -434,6 +465,7 @@ export function buildYearPlan(args: {
   clinicName: string;
   locked?: Map<number, string>;
   blockLengths?: Record<string, number>;
+  pgy?: string;
 }): YearPlan {
   const { otherWeeks, clinicName } = args;
   const blockLengths = args.blockLengths || {};
@@ -481,7 +513,7 @@ export function buildYearPlan(args: {
     }
   }
   // Pass 2 — other rotations into the gaps, earliest fitting gap first.
-  const chunks = dealChunks(otherWeeks, blockLengths);
+  const chunks = dealChunks(otherWeeks, blockLengths, args.pgy);
   const freeRuns = (): { start: number; len: number }[] => {
     const runs: { start: number; len: number }[] = [];
     let s = 0;
@@ -500,7 +532,7 @@ export function buildYearPlan(args: {
   };
   for (const chunk of chunks) {
     let left = chunk.weeks;
-    const len = blockLengthOf(blockLengths, chunk.rotation);
+    const len = blockLengthOf(blockLengths, chunk.rotation, args.pgy);
     while (left > 0) {
       const runs = freeRuns();
       if (!runs.length) throw new Error(`No free weeks left to place ${chunk.rotation} — the year is already full.`);
@@ -1034,6 +1066,8 @@ export function fillYearRanges(args: {
   lockedTotal?: number;
   /** Block length per rotation (1, 2 or 4 weeks per block). */
   blockLengths?: Record<string, number>;
+  /** PGY whose year table this is — block lengths are per year. */
+  pgy?: string;
 }): { counts: Record<string, number>; clinicCount: number; fill: FillChoice[]; flags: string[] } {
   const { mins, maxes, academicYear, savedOther, futureMins } = args;
   const clinicName = 'Clinic';
@@ -1054,24 +1088,23 @@ export function fillYearRanges(args: {
       { overMax },
     );
   }
-  // Effective minimums: a minimum is rounded up to a whole number
-  // of the rotation's blocks (2 weeks minimum in 4-week blocks
-  // starts at 4). A rounded minimum above the maximum cannot be
-  // met inside its own range.
+  // Exact minimums (Deepika, 2026-12-28): 7 weeks of Critical Care
+  // at max 7 must fill, even in 4-week blocks — as 4+3 (one
+  // shorter remainder, never above the maximum). Rounding the
+  // minimum up to whole blocks (7 -> 8) made her exact Year 1
+  // table unfillable for every resident.
   const effMins: Record<string, number> = {};
   const effMaxes: Record<string, number> = {};
   for (const rot of Object.keys(mins)) {
-    const len = blockLengthOf(blockLengths, rot);
     const mn = Math.max(0, Math.floor(Number(mins[rot]) || 0));
     const mx = Math.max(0, Math.floor(Number(maxes[rot]) ?? 52));
-    const rounded = Math.ceil(mn / len) * len;
-    if (rounded > mx) {
+    if (mn > mx) {
       throw fillFailure(
-        `"${rot}" minimum ${mn} weeks cannot be met in ${len}-week blocks within its maximum of ${mx} weeks — raise the maximum or lower the minimum.`,
-        { unmet: [`"${rot}" minimum ${mn} weeks (needs ${len}-week blocks, maximum ${mx} weeks)`] },
+        `"${rot}" minimum ${mn} weeks is above its maximum of ${mx} weeks — raise the maximum or lower the minimum.`,
+        { unmet: [`"${rot}" minimum ${mn} weeks (maximum ${mx} weeks)`] },
       );
     }
-    effMins[rot] = rounded;
+    effMins[rot] = mn;
     effMaxes[rot] = mx;
   }
   // Locked weeks count toward the minimums: the filler only adds
@@ -1147,13 +1180,19 @@ export function fillYearRanges(args: {
     if (isNightFloatRotation(rot)) {
       cap = Math.min(cap, 8 - sum(isNightFloatRotation, counts) - sum(isNightFloatRotation, lockedCounts), nfHeadroom - sum(isNightFloatRotation, counts) - sum(isNightFloatRotation, lockedCounts));
     }
+    // ACGME/ABIM maximums are HARD caps per resident (Deepika,
+    // 2026-12-28: "resident cannot go beyond ACGME max"), never
+    // warning-only: vacation and other electives at most 12 weeks
+    // (3 months) across the 3 years.
+    if (isVacationRotation(rot)) cap = Math.min(cap, 12 - sum(isVacationRotation, savedOther) - sum(isVacationRotation, counts) - sum(isVacationRotation, lockedCounts));
+    if (isElectiveRotation(rot)) cap = Math.min(cap, 12 - sum(isElectiveRotation, savedOther) - sum(isElectiveRotation, counts) - sum(isElectiveRotation, lockedCounts));
     return Math.max(0, cap);
   };
   // Add weeks to `rot` (up to `want`), in the rotation's own block
   // length, recording why.
   const addTo = (rot: string, want: number, reason: string): number => {
     let added = 0;
-    const len = blockLengthOf(blockLengths, rot);
+    const len = blockLengthOf(blockLengths, rot, args.pgy);
     while (added < want && remaining() > 0) {
       const cap = capFor(rot);
       if (cap <= 0) break;
@@ -1248,7 +1287,7 @@ export function fillYearRanges(args: {
       progress = false;
       for (const rot of cands) {
         if (remaining() <= 0) break;
-        if (addTo(rot, blockLengthOf(blockLengths, rot), 'balance') > 0) progress = true;
+        if (addTo(rot, blockLengthOf(blockLengths, rot, args.pgy), 'balance') > 0) progress = true;
       }
       if (!progress && args.clinicFixed === undefined && remaining() > 0) {
         if (addClinic(2, 'balance') > 0) progress = true;
@@ -1281,6 +1320,10 @@ export function fillYearRanges(args: {
   if (icuTotal > 24) unmet.push(`Critical care is ${icuTotal} weeks across the saved years — at most 6 months (24 weeks) is allowed.`);
   const nfTotal = nfYear + nfOther;
   if (nfTotal > 16) unmet.push(`Night float is ${nfTotal} weeks across the saved years — at most 4 months (16 weeks) in total.`);
+  const vacTotal = sum(isVacationRotation, counts) + sum(isVacationRotation, lockedCounts) + sum(isVacationRotation, savedOther);
+  if (vacTotal > 12) unmet.push(`Vacation is ${vacTotal} weeks across the 3 years — at most 3 months (12 weeks) is allowed (ABIM Dec 2025).`);
+  const elecTotal = sum(isElectiveRotation, counts) + sum(isElectiveRotation, lockedCounts) + sum(isElectiveRotation, savedOther);
+  if (elecTotal > 12) unmet.push(`Elective is ${elecTotal} weeks across the 3 years — at most 3 months (12 weeks) of other electives is allowed (ABIM Dec 2025).`);
   const emptyWeeks = remaining();
   if (unmet.length || emptyWeeks > 0) {
     const bits: string[] = [...unmet];
@@ -1291,9 +1334,9 @@ export function fillYearRanges(args: {
   // length, instead of silently splitting a block.
   for (const [rot, n] of Object.entries(counts)) {
     const total = n + (Number(lockedCounts[rot]) || 0);
-    const len = blockLengthOf(blockLengths, rot);
+    const len = blockLengthOf(blockLengths, rot, args.pgy);
     if (total % len !== 0) {
-      flags.push(`"${rot}" is ${total} weeks — not a whole number of ${len}-week blocks (it ends with a ${total % len}-week piece).`);
+      flags.push(`"${rot}" is ${total} weeks in ${len}-week blocks — filled as ${chunkSizes(total, len).join('+')} (4-week blocks where possible, then a shorter remainder).`);
     }
   }
   const fill: FillChoice[] = [];

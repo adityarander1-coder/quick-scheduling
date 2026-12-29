@@ -3236,11 +3236,30 @@
           });
           return out;
         }
+        // ACGME/ABIM maximums prefilled into max (Deepika,
+        // 2026-12-28: "some of the max should be filled from acgme
+        // rules directly") instead of 52, labelled ACGME, still
+        // editable (higher warns). Only caps the rulebook actually
+        // sets — no invented caps where ACGME is silent. Total-only
+        // caps are shown distributed evenly per year (24 total =
+        // 8/yr shown); the 3-year total column judges the real cap.
+        function acgmeCap(name) {
+          if (/night\s*float|^nf$/i.test(name)) return { perYear: 8, total: 16, label: 'ACGME max 8/yr · 16 total' };
+          if (/icu|critical\s*care/i.test(name)) return { perYear: 8, total: 24, label: 'ACGME max 24 total (8/yr shown)' };
+          if (/^vacation$/i.test(name.trim())) return { perYear: 4, total: 12, label: 'ABIM max 12 total (4/yr shown)' };
+          if (/^elective$/i.test(name.trim())) return { perYear: 4, total: 12, label: 'ABIM max 12 total (4/yr shown)' };
+          return null;
+        }
         function cellVal(p, name, which) {
           var cell = data.weeks && data.weeks[p] && data.weeks[p][name];
-          if (cell == null) return '';
-          if (typeof cell === 'number') return which === 'min' ? cell : '';
-          return cell[which] == null ? '' : cell[which];
+          var cap = which === 'max' ? acgmeCap(name) : null;
+          if (cell == null) return cap ? cap.perYear : '';
+          if (typeof cell === 'number') return which === 'min' ? cell : (cap ? cap.perYear : '');
+          if (cell[which] == null) return cap ? cap.perYear : '';
+          // A saved 52 on a capped rotation is the old untouched
+          // default, not a chosen maximum — show the ACGME cap.
+          if (cap && Number(cell[which]) === 52) return cap.perYear;
+          return cell[which];
         }
         function snapshotWeeksEdits() {
           // Unsaved min/max + block-length edits survive re-renders
@@ -3277,21 +3296,26 @@
               '<h4 style="margin:0 0 0.2rem">Year ' + yr + ' (' + p + ')</h4>' +
               '<p data-rd-weeks-left="' + yr + '" style="margin:0 0 0.4rem;font-size:0.92rem;color:var(--dim)">52 weeks − ' + wl.clinic + ' clinic weeks = <strong>' + wl.left + ' weeks left</strong> to fill in Year ' + yr + '. Minimums and maximums below are judged against the ' + wl.left + ' weeks left.</p>' +
               '<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:0.92rem"><thead><tr><th style="text-align:left;padding:6px;border-bottom:2px solid var(--border)">Rotation</th><th style="padding:6px;border-bottom:2px solid var(--border)">Block</th>' +
-              '<th style="padding:6px;border-bottom:2px solid var(--border)">' + p + ' min–max</th></tr></thead><tbody>';
+              '<th style="padding:6px;border-bottom:2px solid var(--border)">' + p + ' min–max</th>' +
+              '<th style="padding:6px;border-bottom:2px solid var(--border)">3-year total min–max</th></tr></thead><tbody>';
             rows.forEach(function (name) {
-              var bl = (data.blockLengths && data.blockLengths[name] != null) ? Number(data.blockLengths[name]) : 2;
+              var cap = acgmeCap(name);
+              var blRaw = data.blockLengths && (data.blockLengths[p + '|' + name] != null ? data.blockLengths[p + '|' + name] : data.blockLengths[name]);
+              var bl = blRaw != null ? Number(blRaw) : 2;
               html += '<tr><td style="padding:6px;border-bottom:1px solid var(--border)">' + esc(name) + '</td>' +
-                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><select data-rd-bl="' + esc(name) + '" style="padding:0.3rem;border:1px solid var(--border);border-radius:6px">' +
+                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center"><select data-rd-bl="' + esc(name) + '" data-rd-bl-pgy="' + p + '" style="padding:0.3rem;border:1px solid var(--border);border-radius:6px">' +
                 [1, 2, 4].map(function (n) { return '<option value="' + n + '"' + (bl === n ? ' selected' : '') + '>' + n + 'w</option>'; }).join('') + '</select></td>' +
                 '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap">' +
                 '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="min" value="' + esc(cellVal(p, name, 'min')) + '" placeholder="min" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">–' +
-                '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="max" value="' + esc(cellVal(p, name, 'max')) + '" placeholder="max" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center"></td></tr>';
+                '<input type="number" min="0" max="52" step="1" data-rd-rot="' + esc(name) + '" data-rd-pgy="' + p + '" data-rd-which="max" value="' + esc(cellVal(p, name, 'max')) + '" placeholder="max" style="width:56px;padding:0.3rem;border:1px solid var(--border);border-radius:6px;text-align:center">' +
+                (cap ? '<div style="font-size:0.75rem;color:var(--dim)">' + esc(cap.label) + '</div>' : '') + '</td>' +
+                '<td style="padding:4px;border-bottom:1px solid var(--border);text-align:center;white-space:nowrap" data-rd-total-rot="' + esc(name) + '">–</td></tr>';
             });
             html += '</tbody><tfoot>' +
               '<tr><td style="padding:6px;font-weight:700">Minimums total (must be ≤ ' + wl.left + ' weeks left)</td><td></td>' +
-              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-min-' + p + '">0</td></tr>' +
+              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-min-' + p + '">0</td><td></td></tr>' +
               '<tr><td style="padding:6px;font-weight:700">Maximums total (must be ≥ ' + wl.left + ' weeks left)</td><td></td>' +
-              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-max-' + p + '">0</td></tr>' +
+              '<td style="padding:6px;text-align:center;font-weight:700" id="rd-total-max-' + p + '">0</td><td></td></tr>' +
               '</tfoot></table></div></div>';
           });
           wrap.innerHTML = html;
@@ -3311,20 +3335,40 @@
             var cmax = $('rd-total-max-' + p);
             if (cmax) { cmax.textContent = mx; cmax.style.color = (mx > 0 && mx < left) ? '#991b1b' : ''; }
           });
+          // 3-year total per rotation (Year 1+2+3), live as edited,
+          // next to the ACGME cap where one exists (Deepika,
+          // 2026-12-28: "also give three-year total").
+          document.querySelectorAll('[data-rd-total-rot]').forEach(function (cell) {
+            var name = cell.getAttribute('data-rd-total-rot');
+            var mn = 0, mx = 0;
+            ['PGY-1', 'PGY-2', 'PGY-3'].forEach(function (p) {
+              var minInp = document.querySelector('input[data-rd-rot="' + name + '"][data-rd-pgy="' + p + '"][data-rd-which="min"]');
+              var maxInp = document.querySelector('input[data-rd-rot="' + name + '"][data-rd-pgy="' + p + '"][data-rd-which="max"]');
+              mn += minInp ? Number(minInp.value) || 0 : 0;
+              var cap = acgmeCap(name);
+              mx += maxInp && maxInp.value !== '' ? Number(maxInp.value) || 0 : (cap ? cap.perYear : 52);
+            });
+            var cap2 = acgmeCap(name);
+            cell.innerHTML = mn + '–' + mx + (cap2 ? '<div style="font-size:0.75rem;color:' + (mx > cap2.total ? '#991b1b' : 'var(--dim)') + '">' + esc(cap2.label) + '</div>' : '');
+          });
         }
         function gatherWeeks() {
           var weeks = { 'PGY-1': {}, 'PGY-2': {}, 'PGY-3': {} };
           document.querySelectorAll('input[data-rd-rot]').forEach(function (inp) {
             var p = inp.getAttribute('data-rd-pgy'), rot = inp.getAttribute('data-rd-rot'), which = inp.getAttribute('data-rd-which');
             if (!weeks[p][rot]) weeks[p][rot] = { min: 0, max: 52 };
-            weeks[p][rot][which] = inp.value === '' ? (which === 'min' ? 0 : 52) : Number(inp.value);
+            var cap = which === 'max' ? acgmeCap(rot) : null;
+            weeks[p][rot][which] = inp.value === '' ? (which === 'min' ? 0 : (cap ? cap.perYear : 52)) : Number(inp.value);
           });
           return weeks;
         }
         function gatherBlockLengths() {
+          // Per year table (Deepika, 2026-12-28): Year 1 showed 4w
+          // but Preview used 2 — one shared key per rotation meant
+          // the last table (Year 3) overwrote Year 1 on gather.
           var out = {};
           document.querySelectorAll('select[data-rd-bl]').forEach(function (sel) {
-            out[sel.getAttribute('data-rd-bl')] = Number(sel.value);
+            out[sel.getAttribute('data-rd-bl-pgy') + '|' + sel.getAttribute('data-rd-bl')] = Number(sel.value);
           });
           return out;
         }
@@ -3869,7 +3913,7 @@
             var d = r.data;
             var countsLine = d.residentCounts
               ? 'Built for ' + d.residentsBuilt + ' resident' + (d.residentsBuilt === 1 ? '' : 's') + ' in Year' + (d.yearsBuilt.length > 1 ? 's ' : ' ') + d.yearsBuilt.join(', ') +
-                ' (PGY-1 ×' + (d.residentCounts['PGY-1'] || 0) + ', PGY-2 ×' + (d.residentCounts['PGY-2'] || 0) + ', PGY-3 ×' + (d.residentCounts['PGY-3'] || 0) + ').'
+                ' (' + ['PGY-1', 'PGY-2', 'PGY-3'].filter(function (p) { return d.residentCounts[p]; }).map(function (p) { return p + ' ×' + d.residentCounts[p]; }).join(', ') + ').'
               : '';
             if (msg) {
               msg.innerHTML = '<strong class="rd-msg-ok">Preview is valid.</strong> ' + esc(countsLine) + ' Check below, then Fill and draft.' +

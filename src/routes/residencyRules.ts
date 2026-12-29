@@ -54,6 +54,7 @@ import {
   fillYearRanges,
   buildYearPlan,
   blockLengthOf,
+  acgmePerYearCap,
   cadenceMaxClinicCount,
   cadenceWeekPositions,
   countResidentsByPgy,
@@ -288,7 +289,7 @@ async function buildPreview(
   const notices: NoticeItem[] = [];
   const warnings: string[] = [];
   const residents = await companyResidents(companyId);
-  const residentCounts = countResidentsByPgy(residents);
+  let residentCounts = countResidentsByPgy(residents);
   const empty = { ok: false, failures, plans: [] as ResidentPlan[], allResidents: [] as { userId: string; name: string; startPgy: string; clinicGroup: ResidentPlan['clinicGroup']; yearsBuiltFor: number[] }[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[] };
   if (!residents.length) {
     failures.push('No residents with a PGY-1, PGY-2 or PGY-3 job role were found — add residents with PGY job roles first.');
@@ -336,7 +337,21 @@ async function buildPreview(
   }
   if (!yearsToBuild.length) {
     failures.push('The date range is too short for a whole academic year (52 weeks) — widen the start or end date.');
-    return { ...empty, yearsSkipped, notices };
+    return { ...empty, residentCounts, yearsSkipped, notices };
+  }
+  // One year picked = that year ONLY (Deepika, 2026-12-28: "it asks
+  // for second and third year despite choosing only 1st year"). A
+  // single-year run builds only that PGY's residents; unselected
+  // years never block it and produce no notices or warnings.
+  // All-years mode keeps the empty-year skip notices.
+  const singleYear = yearsToBuild.length === 1 ? yearsToBuild[0] : null;
+  if (singleYear) residentCounts = countResidentsByPgy(residents.filter((r: any) => pgyOfJobRole(r.jobRoleName) === `PGY-${singleYear}`));
+  const runResidents = singleYear
+    ? residents.filter((r: any) => pgyOfJobRole(r.jobRoleName) === `PGY-${singleYear}`)
+    : residents;
+  if (singleYear && !runResidents.length) {
+    failures.push(`No PGY-${singleYear} residents were found — add residents with the PGY-${singleYear} job role first.`);
+    return { ...empty, residentCounts, yearsSkipped, notices };
   }
   // Only picked rotations are scheduled (Deepika, 2026-12-10 — the
   // director selects rotations FIRST; unselected rotations are never
@@ -344,24 +359,30 @@ async function buildPreview(
   const selected = new Set((rules.selectedRotations || []).map((s) => s.toLowerCase()));
   if (!selected.size) {
     failures.push('No rotations are selected in the rules box — pick the rotations for these rules first.');
-    return { ...empty, yearsSkipped, notices };
+    return { ...empty, residentCounts, yearsSkipped, notices };
   }
   if (opts.mode === 'rotations') {
     const ticked = (opts.rotations || []).map(String);
     if (!ticked.length) {
       failures.push('Tick at least one rotation to fill — only ticked rotations are filled.');
-      return { ...empty, yearsSkipped, notices };
+      return { ...empty, residentCounts, yearsSkipped, notices };
     }
     for (const t of ticked) {
       if (!knownShiftTypes.has(t.toLowerCase())) failures.push(`"${t}" is not a shift type in this company — it cannot be filled.`);
       else if (!selected.has(t.toLowerCase())) failures.push(`"${t}" is not selected in the rules box — pick it in the rotations for these rules first.`);
     }
-    if (failures.length) return { ...empty, yearsSkipped, notices };
+    if (failures.length) return { ...empty, residentCounts, yearsSkipped, notices };
   }
   // A rule needing more residents than the year has must be said
   // BEFORE autofill runs: a clinic group covering residents who are
   // no longer active residents fails here, naming the group.
-  failures.push(...clinicGroupWarnings(groups, residents));
+  failures.push(...clinicGroupWarnings(
+    singleYear
+      ? groups.filter((g) => g.memberIds.some((id) => runResidents.some((r: any) => String(r.id) === String(id))))
+          .map((g) => ({ ...g, memberIds: g.memberIds.filter((id) => runResidents.some((r: any) => String(r.id) === String(id))) }))
+      : groups,
+    runResidents,
+  ));
   // Min/max range violations notify right away and block Filling the
   // blocks for the year until fixed (Deepika, 2026-12-10): a
   // violation blocks only the years that need its PGY (a run-total
@@ -371,7 +392,11 @@ async function buildPreview(
   // requires min/max or Filling the blocks (Deepika, 2026-12-26 —
   // clinic-only rotations fill was blocked by "maximums add up to 10
   // weeks"), so range errors never block a rotations run.
-  const yearPgyOf = (r: any, academicYear: number): string => nextPgy(pgyOfJobRole(r.jobRoleName)!, academicYear - 1);
+  const yearPgyOf = (r: any, academicYear: number): string =>
+    // Single-year run uses that year's table for that PGY cohort
+    // (Year 2 = PGY-2 residents on the Year 2 table), never the
+    // next PGY's table.
+    singleYear ? `PGY-${singleYear}` : nextPgy(pgyOfJobRole(r.jobRoleName)!, academicYear - 1);
   // Real clinic count per PGY (Deepika, 2026-12-26): groups staggered
   // by start date get 10 or 11 cadence weeks in a year, so the range
   // check uses the actual maximum count among that PGY's groups in
@@ -382,7 +407,7 @@ async function buildPreview(
     for (const y of yearsToBuild) {
       const count = clinicPositionsForResident(g, yearStartOf(y)).positions.length;
       for (const id of g.memberIds) {
-        const r = residents.find((x: any) => String(x.id) === String(id));
+        const r = runResidents.find((x: any) => String(x.id) === String(id));
         if (!r) continue;
         const p = yearPgyOf(r, y);
         clinicPerPgy[p] = Math.max(clinicPerPgy[p] || 0, count);
@@ -390,7 +415,7 @@ async function buildPreview(
     }
   }
   const neededPgys = new Set<string>();
-  for (const y of yearsToBuild) for (const r of residents) neededPgys.add(yearPgyOf(r, y));
+  for (const y of yearsToBuild) for (const r of runResidents) neededPgys.add(yearPgyOf(r, y));
   // Empty year/PGY never blocks drafting (Deepika, 2026-12-27: "if i
   // dont choose for pgy2 i cant draft the schedule"). A PGY with no
   // min/max set is simply skipped in Filling the blocks — its
@@ -400,7 +425,8 @@ async function buildPreview(
     for (const [rot, cell] of Object.entries(rules.weeks[pgy] || {})) {
       if (!selected.has(rot.toLowerCase())) continue;
       const r = asRange(cell);
-      if (r.min > 0 || r.max < 52) return true;
+      // An ACGME-prefilled max alone is not a chosen year.
+      if (r.min > 0 || (r.max < 52 && r.max !== acgmePerYearCap(rot))) return true;
     }
     return false;
   };
@@ -417,16 +443,20 @@ async function buildPreview(
       failures.push('No min or max is set for any year — set a year\'s minimums first (Year 1, Year 2 or Year 3 in the rules box).');
     }
     for (const re of validateMinMaxRanges(rules.weeks, clinicPerPgy)) {
-      if (re.pgy === null || (neededPgys.has(re.pgy) && !emptyPgys.has(re.pgy))) failures.push(re.message);
+      // Single-year run: run-total (pgy null) errors span unselected
+      // years too — they must not block the selected year.
+      if (singleYear ? (re.pgy !== null && neededPgys.has(re.pgy) && !emptyPgys.has(re.pgy))
+                     : (re.pgy === null || (neededPgys.has(re.pgy) && !emptyPgys.has(re.pgy)))) failures.push(re.message);
     }
   }
   // A maximum above an ACGME maximum is a notification, not a block
   // (Deepika, 2026-12-10): the run still proceeds, and the warnings
   // ride along with the preview so she sees them right away.
   for (const w of validateMinMaxWarnings(rules.weeks)) {
-    if (w.pgy === null || neededPgys.has(w.pgy)) warnings.push(w.message);
+    if (singleYear ? (w.pgy !== null && neededPgys.has(w.pgy))
+                   : (w.pgy === null || neededPgys.has(w.pgy))) warnings.push(w.message);
   }
-  if (failures.length) return { ...empty, yearsSkipped, notices };
+  if (failures.length) return { ...empty, residentCounts, yearsSkipped, notices };
 
   // Drafts already saved for years NOT in this run (this resident's own
   // totals — caps and cumulative minimums are judged per resident
@@ -485,7 +515,7 @@ async function buildPreview(
 
   for (const academicYear of yearsToBuild) {
     const yearStart = yearStartOf(academicYear);
-    for (const r of residents) {
+    for (const r of runResidents) {
       const startPgy = pgyOfJobRole(r.jobRoleName)!;
       const pgy = yearPgyOf(r, academicYear);
       const plan = getPlan(r);
@@ -576,9 +606,28 @@ async function buildPreview(
           if (!specTargetsMe) continue;
           const inRules = rules.weeks[pgy]?.[rot] || rules.weeks[pgy]?.[Object.keys(rules.weeks[pgy] || {}).find((k) => k.toLowerCase() === rot.toLowerCase()) || ''];
           const range = inRules ? asRange(inRules) : { min: 0, max: 52 };
-          const want = spec?.weeks ?? range.min;
+          let want = spec?.weeks ?? range.min;
+          // ACGME maximums are hard caps in every autofill door
+          // (Deepika, 2026-12-28): night float 8/yr and 16 total,
+          // critical care 24 total, vacation/elective 12 total.
+          const saved = { ...savedOtherCounts(uid) };
+          for (const [n, c] of Object.entries(locked.counts)) saved[n] = (saved[n] || 0) + c;
+          const capRemaining = isNightFloatRotation(rot)
+            ? Math.min(8, 16 - Object.entries(saved).filter(([n]) => isNightFloatRotation(n)).reduce((t, [, n]) => t + n, 0))
+            : isIcuRotation(rot)
+              ? 24 - Object.entries(saved).filter(([n]) => isIcuRotation(n)).reduce((t, [, n]) => t + n, 0)
+              : rot.trim().toLowerCase() === 'vacation' || rot.trim().toLowerCase() === 'elective'
+                ? 12 - (saved[rot] || 0)
+                : 52;
+          if (want > Math.max(0, capRemaining)) {
+            notices.push({
+              kind: 'unmet-minimum', residentName: plan.name, rotation: rot, year: academicYear,
+              message: `${plan.name}: "${rot}" ${want} weeks would go beyond the ACGME maximum — only ${Math.max(0, capRemaining)} weeks can be filled for this resident. Lower the minimum.`,
+            });
+            want = Math.max(0, capRemaining);
+          }
           if (!spec && want <= 0) continue; // not for this PGY — skip silently
-          const blockLen = blockLengthOf(rules.blockLengths || {}, rot);
+          const blockLen = blockLengthOf(rules.blockLengths || {}, rot, pgy);
           // Restrict to the spec's date window when given.
           const windowFree = new Set<number>();
           if (spec?.startDate || spec?.endDate) {
@@ -688,12 +737,12 @@ async function buildPreview(
             message: `${plan.name}: ${skippedOutOfWindow} clinic week${skippedOutOfWindow === 1 ? '' : 's'} of clinic group "${myGroup.name}" fall outside the group's dates or days, so they were not placed.`,
           });
         }
-        for (let y = academicYear + 1; y <= 3; y++) {
+        if (!singleYear) for (let y = academicYear + 1; y <= 3; y++) {
           futureClinicMin += clinicPositionsForResident(myGroup, yearStartOf(y)).positions.length;
         }
       }
       const futureMins: Record<string, number> = {};
-      for (let y = academicYear + 1; y <= 3; y++) {
+      for (let y = singleYear ? 4 : academicYear + 1; y <= 3; y++) {
         const fpgy = nextPgy(pgy, y - academicYear);
         for (const [rot, cell] of Object.entries(rules.weeks[fpgy] || {})) {
           if (selected.has(rot.toLowerCase())) futureMins[rot] = (futureMins[rot] || 0) + asRange(cell).min;
@@ -705,10 +754,10 @@ async function buildPreview(
           mins, maxes,
           clinicMin, clinicMax, clinicFixed,
           academicYear,
-          savedOther: savedOtherCounts(uid),
+          savedOther: singleYear ? {} : savedOtherCounts(uid),
           futureMins, futureClinicMin,
           lockedCounts: locked.counts, lockedTotal: locked.total,
-          blockLengths: rules.blockLengths || {},
+          blockLengths: rules.blockLengths || {}, pgy,
         });
       } catch (e: any) {
         const f = e as FillFailure & Error;
@@ -727,7 +776,7 @@ async function buildPreview(
       const otherWeeks: Record<string, number> = { ...filled.counts };
       const yearPlan = buildYearPlan({
         otherWeeks, clinicPositions, clinicName,
-        locked: locked.weekMap, blockLengths: rules.blockLengths || {},
+        locked: locked.weekMap, blockLengths: rules.blockLengths || {}, pgy,
       });
       for (const flag of yearPlan.flags) {
         const kind: NoticeItem['kind'] = /interrupted/i.test(flag) ? 'interrupted-block' : /skipped/i.test(flag) ? 'skipped-clinic-week' : 'uneven-block';
@@ -808,7 +857,7 @@ async function buildPreview(
   // 0 elective weeks. Caps and minimums are per resident, so they
   // are judged per resident against that resident's own totals. A
   // failure blocks only that resident's LAST built year and names it.
-  for (const p of plans) {
+  for (const p of singleYear ? [] : plans) {
     if (!p.years.length) continue;
     const byYear = savedByResidentYear.get(p.userId) || new Map<number, { counts: Record<string, number>; weekList: string[] }>();
     const totals: Record<string, number> = { ...p.totalCounts };
@@ -1012,11 +1061,16 @@ router.put('/', requireRole('owner', 'scheduler'), async (req: Request, res: Res
     const selectedSet = new Set(selectedRotations.map((s) => s.toLowerCase()));
     // Block lengths: 1, 2 or 4 weeks per block, only for selected rotations.
     const keptBlockLengths: Record<string, number> = {};
-    for (const [rot, len] of Object.entries(blockLengths)) {
+    for (const [key, len] of Object.entries(blockLengths)) {
       const n = Number(len);
+      // Per-year keys "PGY-N|Rotation" (2026-12-28); plain legacy
+      // rotation keys still accepted.
+      const [maybePgy, ...rest] = key.split('|');
+      const rot = rest.length ? rest.join('|') : key;
+      if (rest.length && !PGYS.includes(maybePgy as any)) { errors.push(`"${key}" block length year must be PGY-1, PGY-2 or PGY-3.`); continue; }
       if (n !== 1 && n !== 2 && n !== 4) { errors.push(`"${rot}" block length must be 1, 2 or 4 weeks.`); continue; }
       if (!selectedSet.has(rot.toLowerCase())) { errors.push(`"${rot}" has a block length but is not selected — select it in the rotations for these rules.`); continue; }
-      keptBlockLengths[rot] = n;
+      keptBlockLengths[key] = n;
     }
     if (!Array.isArray(overrides)) {
       errors.push('Overrides were not sent correctly.');
@@ -1105,9 +1159,12 @@ router.post('/check-conflicts', requireRole('owner', 'scheduler'), async (req: R
     const clinicGroups = await loadClinicGroups(companyId);
     const selectedSet = new Set(selectedRotations.map((s) => s.toLowerCase()));
     const weeksErrors = [...validateWeeksTable(weeks, shiftTypes)];
-    for (const [rot, len] of Object.entries(blockLengths)) {
+    for (const [key, len] of Object.entries(blockLengths)) {
       const n = Number(len);
-      if (n !== 1 && n !== 2 && n !== 4) weeksErrors.push(`"${rot}" block length must be 1, 2 or 4 weeks.`);
+      const [maybePgy, ...rest] = key.split('|');
+      const rot = rest.length ? rest.join('|') : key;
+      if (rest.length && !PGYS.includes(maybePgy as any)) weeksErrors.push(`"${key}" block length year must be PGY-1, PGY-2 or PGY-3.`);
+      else if (n !== 1 && n !== 2 && n !== 4) weeksErrors.push(`"${rot}" block length must be 1, 2 or 4 weeks.`);
       else if (!selectedSet.has(rot.toLowerCase())) weeksErrors.push(`"${rot}" has a block length but is not selected — select it in the rotations for these rules.`);
     }
     for (const pgy of PGYS) {
