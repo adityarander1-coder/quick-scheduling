@@ -497,6 +497,10 @@ async function buildPreview(
   };
 
   const plans: ResidentPlan[] = [];
+  // Extra weeks above program maximums, grouped for one short
+  // notice per rotation/extra/clinic-count instead of per-resident
+  // spam (Deepika, 2026-12-28: clinic weeks differ per resident).
+  const overflowGroups = new Map<string, { year: number; rotation: string; extra: number; max: number; clinicCount: number; names: string[] }>();
   const planByResident = new Map<string, ResidentPlan>();
   const getPlan = (r: any): ResidentPlan => {
     const uid = String(r.id);
@@ -748,7 +752,7 @@ async function buildPreview(
           if (selected.has(rot.toLowerCase())) futureMins[rot] = (futureMins[rot] || 0) + asRange(cell).min;
         }
       }
-      let filled: { counts: Record<string, number>; clinicCount: number; fill: FillChoice[]; flags: string[] };
+      let filled: { counts: Record<string, number>; clinicCount: number; fill: FillChoice[]; flags: string[]; overflow: { rotation: string; extra: number; max: number; clinicCount: number }[] };
       try {
         filled = fillYearRanges({
           mins, maxes,
@@ -824,14 +828,49 @@ async function buildPreview(
         });
         continue;
       }
+      for (const o of filled.overflow) {
+        const key = [academicYear, o.rotation, o.extra, o.max, o.clinicCount].join('|');
+        let g = overflowGroups.get(key);
+        if (!g) { g = { year: academicYear, rotation: o.rotation, extra: o.extra, max: o.max, clinicCount: o.clinicCount, names: [] }; overflowGroups.set(key, g); }
+        g.names.push(plan.name);
+      }
       noteSavedYear(uid, academicYear, counts, weekList);
     }
+  }
+  for (const g of overflowGroups.values()) {
+    notices.push({
+      kind: 'over-max', rotation: g.rotation, year: g.year,
+      message: `${g.names.join(', ')} (${g.names.length} resident${g.names.length === 1 ? '' : 's'}, clinic ${g.clinicCount} weeks): ${g.rotation} +${g.extra} extra week${g.extra === 1 ? '' : 's'} above its maximum of ${g.max} — clinic weeks differ per resident, filled so no week is empty.`,
+    });
   }
 
   // Collapse identical notice lines (the same split block flagged
   // once per chunk, the same clinic week skipped twice): the end
   // notification lists each impossible item once, with its reason.
   const dedupeNotices = (): void => {
+    // Group identical uneven-block flags across residents into one
+    // short line (the same 4+3 split flagged 17 times is spam).
+    const flagGroups = new Map<string, { year: number; flag: string; names: string[] }>();
+    for (let i = notices.length - 1; i >= 0; i--) {
+      const n = notices[i];
+      if ((n.kind !== 'uneven-block' && n.kind !== 'interrupted-block') || !n.residentName) continue;
+      // Interrupted blocks differ only by starting week — group
+      // them without the week number.
+      const flag = n.message.slice(n.message.indexOf(': ') + 2).replace(/ starting week \d+/, '');
+      const key = [n.kind, n.year, flag].join('|');
+      let g = flagGroups.get(key);
+      if (!g) { g = { year: n.year, flag, names: [] }; flagGroups.set(key, g); }
+      if (!g.names.includes(n.residentName)) g.names.unshift(n.residentName);
+      notices.splice(i, 1);
+    }
+    for (const g of flagGroups.values()) {
+      notices.push({
+        kind: 'uneven-block', year: g.year,
+        message: g.names.length === 1
+          ? `${g.names[0]} (Year ${g.year}): ${g.flag}`
+          : `${g.names.length} residents (Year ${g.year}): ${g.flag}`,
+      });
+    }
     const seen = new Set<string>();
     for (let i = notices.length - 1; i >= 0; i--) {
       const n = notices[i];

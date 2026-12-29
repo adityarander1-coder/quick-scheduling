@@ -1068,7 +1068,7 @@ export function fillYearRanges(args: {
   blockLengths?: Record<string, number>;
   /** PGY whose year table this is — block lengths are per year. */
   pgy?: string;
-}): { counts: Record<string, number>; clinicCount: number; fill: FillChoice[]; flags: string[] } {
+}): { counts: Record<string, number>; clinicCount: number; fill: FillChoice[]; flags: string[]; overflow: { rotation: string; extra: number; max: number; clinicCount: number }[] } {
   const { mins, maxes, academicYear, savedOther, futureMins } = args;
   const clinicName = 'Clinic';
   const blockLengths = args.blockLengths || {};
@@ -1300,16 +1300,72 @@ export function fillYearRanges(args: {
       }
     }
   }
-  // The year must end at exactly 52 weeks: every minimum met, every
-  // maximum respected, nothing left empty. When it cannot be filled,
-  // say exactly what could not be done — the caller turns this into
-  // the end notification instead of writing a broken draft.
+  // (3) No empty weeks (Deepika, 2026-12-28): clinic weeks differ
+  // per resident (groups land 10 or 11 in the year, ungrouped 0),
+  // so an exact table totalling 41 leaves 1 or 11 weeks empty for
+  // most residents — Preview built only 6/17. Fill every remaining
+  // week anyway, exceeding the PROGRAM maximum only as needed,
+  // preferring Day Ward / general rotations, 4-week chunks first,
+  // round-robin so 11 extra weeks distribute (4+4+3) instead of
+  // piling onto one rotation. ACGME hard caps still bind: night
+  // float 8/yr + 16 total, critical care 24 total, vacation/
+  // elective 12 total — extra weeks never cross them. Each extra
+  // is reported in `overflow` so the caller can notice it grouped.
+  const overflow: { rotation: string; extra: number; max: number; clinicCount: number }[] = [];
+  if (remaining() > 0) {
+    const acgmeRoom = (rot: string): number => {
+      let room = remaining();
+      if (isIcuRotation(rot)) room = Math.min(room, icuHeadroom - sum(isIcuRotation, counts) - sum(isIcuRotation, lockedCounts));
+      if (isNightFloatRotation(rot)) room = Math.min(room, 8 - sum(isNightFloatRotation, counts) - sum(isNightFloatRotation, lockedCounts), nfHeadroom - sum(isNightFloatRotation, counts) - sum(isNightFloatRotation, lockedCounts));
+      if (isVacationRotation(rot)) room = Math.min(room, 12 - sum(isVacationRotation, savedOther) - sum(isVacationRotation, counts) - sum(isVacationRotation, lockedCounts));
+      if (isElectiveRotation(rot)) room = Math.min(room, 12 - sum(isElectiveRotation, savedOther) - sum(isElectiveRotation, counts) - sum(isElectiveRotation, lockedCounts));
+      return Math.max(0, room);
+    };
+    // Day Ward / general first; critical care and night float only
+    // when nothing general can take the weeks (their exact weeks,
+    // e.g. Critical Care 7 = 4+3, stay untouched).
+    const overflowRank = (r: string): number => {
+      if (/ward|inpatient|hospitalist/i.test(r)) return 0;
+      if (isVacationRotation(r) || isElectiveRotation(r)) return 90;
+      if (isIcuRotation(r) || isNightFloatRotation(r)) return 50;
+      return 10;
+    };
+    const cands = Object.keys(counts).sort((a, b) =>
+      overflowRank(a) - overflowRank(b) || (effMaxes[b] ?? 0) - (effMaxes[a] ?? 0) || a.localeCompare(b));
+    let progress = true;
+    while (remaining() > 0 && progress) {
+      progress = false;
+      for (const rot of cands) {
+        if (remaining() <= 0) break;
+        const take = Math.min(4, remaining(), acgmeRoom(rot));
+        if (take <= 0) continue;
+        counts[rot] = (counts[rot] ?? 0) + take;
+        reasons[rot] = 'extra — clinic weeks differ';
+        const existing = overflow.find((o) => o.rotation === rot);
+        if (existing) existing.extra += take;
+        else overflow.push({ rotation: rot, extra: take, max: effMaxes[rot] ?? 52, clinicCount });
+        progress = true;
+      }
+    }
+  }
+  // The year must end at exactly 52 weeks: every minimum met,
+  // nothing left empty. Program maximums may be exceeded only by
+  // the overflow above (noticed, grouped); ACGME caps never. When
+  // it still cannot be filled, say exactly what could not be done.
+  // Extra = weeks above the program maximum (overflow may first
+  // top a rotation up to its maximum when an ACGME cap held it back).
+  for (let i = overflow.length - 1; i >= 0; i--) {
+    const o = overflow[i];
+    o.extra = (counts[o.rotation] ?? 0) + (Number(lockedCounts[o.rotation]) || 0) - o.max;
+    if (o.extra <= 0) overflow.splice(i, 1);
+  }
+  const overflowRots = new Set(overflow.map((o) => o.rotation));
   const unmet: string[] = [];
   for (const [rot, n] of Object.entries(counts)) {
     const total = n + (Number(lockedCounts[rot]) || 0);
     const mn = mins[rot] ?? 0, mx = maxes[rot] ?? 52;
     if (total < mn) unmet.push(`"${rot}" minimum ${mn} weeks could not be met — only ${total} weeks were possible.`);
-    if (total > mx) unmet.push(`"${rot}" is ${total} weeks — above its maximum of ${mx} weeks.`);
+    if (total > mx && !overflowRots.has(rot)) unmet.push(`"${rot}" is ${total} weeks — above its maximum of ${mx} weeks.`);
   }
   if (clinicCount < args.clinicMin || clinicCount > args.clinicMax) {
     unmet.push(`Clinic is ${clinicCount} weeks — outside its ${args.clinicMin}–${args.clinicMax} week range.`);
@@ -1327,7 +1383,7 @@ export function fillYearRanges(args: {
   const emptyWeeks = remaining();
   if (unmet.length || emptyWeeks > 0) {
     const bits: string[] = [...unmet];
-    if (emptyWeeks > 0) bits.push(`${emptyWeeks} week${emptyWeeks === 1 ? '' : 's'} were left empty — no rotation had room left to fill them.`);
+    if (emptyWeeks > 0) bits.push(`${emptyWeeks} week${emptyWeeks === 1 ? '' : 's'} were left empty — every rotation is at its ACGME maximum (night float 8/year and 16 total, critical care 24 total, vacation/elective 12 total), so no rotation may take them.`);
     throw fillFailure(bits.join(' '), { unmet: unmet.length ? unmet : undefined, emptyWeeks: emptyWeeks > 0 ? emptyWeeks : undefined });
   }
   // Flag a rotation whose weeks do not divide evenly into its block
@@ -1347,7 +1403,7 @@ export function fillYearRanges(args: {
   }
   fill.push({ rotation: clinicName, min: args.clinicMin, max: args.clinicMax, final: clinicCount, added: clinicCount - args.clinicMin, reason: reasons[clinicName] || 'minimum' });
   fill.sort((a, b) => rank(a.rotation) - rank(b.rotation) || a.rotation.localeCompare(b.rotation));
-  return { counts, clinicCount, fill, flags };
+  return { counts, clinicCount, fill, flags, overflow };
 }
 
 /** One-paragraph summary of the saved rules for the AI planner context (same-brain: every door). */
