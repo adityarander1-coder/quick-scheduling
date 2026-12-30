@@ -722,6 +722,9 @@ export interface StaggerJob {
   clinicPositions: number[];
   locked: Map<number, string>;
   pgy: string;
+  /** Optional spec date window per rotation: only these week
+   * indexes may hold that rotation (Filling rotations specs). */
+  allowed?: Record<string, Set<number>>;
 }
 
 /**
@@ -740,7 +743,12 @@ export function assignStaggered(
   clinicName: string,
   blockLengths?: Record<string, number>,
 ): { weeks: Map<string, string[]>; flags: Map<string, string[]> } | { failedRotation: string; suggested: number } {
-  const rotations = [...new Set(jobs.flatMap((j) => Object.keys(j.counts).filter((r) => j.counts[r] > 0)))];
+  const rotations = [...new Set(jobs.flatMap((j) => [
+    ...Object.keys(j.counts).filter((r) => j.counts[r] > 0),
+    // Locked weeks (saved block drafts) load the same weekly
+    // capacity even when this run places none of that rotation.
+    ...[...j.locked.values()].filter((r) => r && r !== clinicName),
+  ]))];
   // Total demand must fit capacity × 52 (locked weeks of that rotation count too).
   for (const rot of rotations) {
     const demand = jobs.reduce((s, j) => s + (j.counts[rot] || 0)
@@ -765,18 +773,26 @@ export function assignStaggered(
       let cursor = (ji * 3 + attempt * 5) % 52;
       for (const chunk of ordered) {
         let left = chunk.weeks;
+        const allowed = j.allowed?.[chunk.rotation];
         while (left > 0) {
           let placed = false;
           for (let step = 0; step < 52; step++) {
             const w = (cursor + step) % 52;
-            if (a[w] === null) { a[w] = chunk.rotation; cursor = w + 1; left--; placed = true; break; }
+            if (a[w] === null && (!allowed || allowed.has(w))) { a[w] = chunk.rotation; cursor = w + 1; left--; placed = true; break; }
           }
           if (!placed) break;
         }
       }
       return a;
     });
-    if (slots.some((a) => a.some((v) => v === null))) continue;
+    // Partial years are fine (Filling rotations: ticked rotations +
+    // clinic may total under 52; the rest stays empty). But every
+    // requested week must have been placed — a spec window too
+    // small to hold its weeks is a failed assignment, not a
+    // silently short fill.
+    const short = jobs.some((j, ji) => Object.entries(j.counts).some(([rot, n]) =>
+      slots[ji].filter((v) => v === rot).length < n));
+    if (short) continue;
     const load: Record<string, number[]> = {};
     for (const rot of rotations) load[rot] = new Array(52).fill(0);
     slots.forEach((a) => a.forEach((v, w) => { if (v && load[v]) load[v][w]++; }));
@@ -805,21 +821,30 @@ export function assignStaggered(
       const w1 = free[Math.floor(rnd() * free.length)];
       const w2 = free[Math.floor(rnd() * free.length)];
       if (w1 === w2) continue;
-      const r1 = slots[ji][w1]!, r2 = slots[ji][w2]!;
-      if (r1 === r2 || !load[r1] || !load[r2]) continue;
-      const before = overPenalty(r1, w1) + overPenalty(r1, w2) + overPenalty(r2, w1) + overPenalty(r2, w2)
-        + 60 * (transitions(ji, w1) + transitions(ji, w2));
-      // apply
+      const r1 = slots[ji][w1], r2 = slots[ji][w2];
+      if (r1 === r2) continue;
+      if ((r1 && !load[r1]) || (r2 && !load[r2])) continue;
+      // Spec windows: a rotation may only move into its own window.
+      const allowed = jobs[ji].allowed;
+      if (r1 && allowed?.[r1] && !allowed[r1].has(w2)) continue;
+      if (r2 && allowed?.[r2] && !allowed[r2].has(w1)) continue;
+      const pen = (): number =>
+        (r1 ? overPenalty(r1, w1) + overPenalty(r1, w2) : 0) +
+        (r2 ? overPenalty(r2, w1) + overPenalty(r2, w2) : 0) +
+        60 * (transitions(ji, w1) + transitions(ji, w2));
+      const before = pen();
+      // apply (empty weeks swap too — partial rotations years)
       slots[ji][w1] = r2; slots[ji][w2] = r1;
-      load[r1][w1]--; load[r1][w2]++; load[r2][w2]--; load[r2][w1]++;
-      const after = overPenalty(r1, w1) + overPenalty(r1, w2) + overPenalty(r2, w1) + overPenalty(r2, w2)
-        + 60 * (transitions(ji, w1) + transitions(ji, w2));
+      if (r1) { load[r1][w1]--; load[r1][w2]++; }
+      if (r2) { load[r2][w2]--; load[r2][w1]++; }
+      const after = pen();
       const temp = 8 * (1 - it / iterations) + 0.2;
       if (after <= before || rnd() < Math.exp(-(after - before) / temp)) {
         over = totalOver();
       } else {
         slots[ji][w1] = r1; slots[ji][w2] = r2;
-        load[r1][w1]++; load[r1][w2]--; load[r2][w2]++; load[r2][w1]--;
+        if (r1) { load[r1][w1]++; load[r1][w2]--; }
+        if (r2) { load[r2][w2]++; load[r2][w1]--; }
       }
     }
     if (over > 0) continue;
@@ -839,7 +864,7 @@ export function assignStaggered(
       }
       return [j.key, out] as [string, string[]];
     }));
-    return { weeks: new Map(jobs.map((j, ji) => [j.key, slots[ji] as string[]])), flags };
+    return { weeks: new Map(jobs.map((j, ji) => [j.key, slots[ji].map((v) => v || '')])), flags };
   }
   // Name the scarcest rotation as the one to raise.
   const rot = [...rotations].sort((a, b) =>

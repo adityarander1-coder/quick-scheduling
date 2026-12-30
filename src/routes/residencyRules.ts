@@ -224,43 +224,6 @@ function clinicPositionsForResident(
   return { positions, skippedOutOfWindow };
 }
 
-/** Place `weeks` of one rotation into the free weeks of a year, in
- * `blockLen`-week chunks, earliest free run first (contiguous where
- * possible). Returns the blocks placed and how many weeks could not
- * be placed. `free` is the set of week indices still empty. */
-function placeRotationWeeks(
-  rotation: string, weeks: number, blockLen: number, free: Set<number>,
-): { blocks: { startWeek: number; weeks: number }[]; placed: number } {
-  const blocks: { startWeek: number; weeks: number }[] = [];
-  let placed = 0;
-  let left = weeks;
-  while (left > 0) {
-    // Earliest contiguous free run of blockLen (or whatever is left).
-    const want = Math.min(blockLen, left);
-    const sorted = [...free].sort((a, b) => a - b);
-    let runStart = -1;
-    for (const s of sorted) {
-      let ok = true;
-      for (let k = 0; k < want; k++) if (!free.has(s + k)) { ok = false; break; }
-      if (ok) { runStart = s; break; }
-    }
-    if (runStart >= 0) {
-      for (let k = 0; k < want; k++) free.delete(runStart + k);
-      blocks.push({ startWeek: runStart, weeks: want });
-      placed += want;
-      left -= want;
-    } else if (sorted.length) {
-      // No contiguous run: take single free weeks (flagged by the caller).
-      const s = sorted[0];
-      free.delete(s);
-      blocks.push({ startWeek: s, weeks: 1 });
-      placed += 1;
-      left -= 1;
-    } else break;
-  }
-  return { blocks, placed };
-}
-
 async function buildPreview(
   companyId: string,
   opts: {
@@ -623,6 +586,104 @@ async function buildPreview(
       noteSavedYear(j.uid, academicYear, counts, weekList);
     }
   };
+  // Filling rotations cohort (Deepika, 2026-12-29: "still it fills
+  // all residents in each rotation at once" — rotations mode placed
+  // every resident earliest-first and ignored residents/week).
+  // Same staggered solver as blocks: collect every resident first,
+  // then assign inside residents/week, clinic cadence fixed, saved
+  // block drafts locked. Exact ticked totals; empty weeks stay
+  // empty (extra-week choice is blocks mode only).
+  type RotationJob = { plan: ResidentPlan; uid: string; pgy: string;
+    counts: Record<string, number>; clinicPositions: number[];
+    clinicNameUsed: string; locked: LockedYear;
+    allowed: Record<string, Set<number>>;
+    wants: Record<string, number>; ranges: Record<string, { min: number; max: number }>;
+    myGroup: ClinicGroup | null; yearStart: Date };
+  let rotationJobs: RotationJob[] = [];
+  const finalizeRotationJobs = (academicYear: number): void => {
+    if (!rotationJobs.length) return;
+    const jobs = rotationJobs; rotationJobs = [];
+    const rotations = [...new Set(jobs.flatMap((j) => [
+      ...Object.keys(j.counts).filter((r) => j.counts[r] > 0),
+      ...Object.keys(j.locked.counts),
+    ]))].filter((r) => !isClinicRotation(r));
+    const capacities: Record<string, number> = {};
+    for (const rot of rotations) {
+      let cap = Infinity;
+      for (const pgy of [...new Set(jobs.map((j) => j.pgy))]) {
+        const cohort = jobs.filter((j) => j.pgy === pgy);
+        const weeksEach = Math.max(...cohort.map((j) => (j.counts[rot] || 0) + (j.locked.counts[rot] || 0)), 0);
+        cap = Math.min(cap, capacityOf(rules.capacities, pgy, rot, residentCounts[pgy] || cohort.length, weeksEach));
+      }
+      capacities[rot] = cap;
+    }
+    // Clinic cadence is fixed by the groups — never capacity-moved.
+    const clinicCapName = jobs.find((j) => j.clinicNameUsed)?.clinicNameUsed || clinicName;
+    capacities[clinicCapName] = Math.max(jobs.length, 1);
+    const assigned = assignStaggered(
+      jobs.map((j) => ({ key: j.uid, counts: j.counts, clinicPositions: j.clinicPositions,
+        locked: j.locked.weekMap, pgy: j.pgy, allowed: j.allowed })),
+      capacities, clinicCapName, rules.blockLengths || {});
+    if ('failedRotation' in assigned) {
+      const rot = assigned.failedRotation;
+      capacityQuestions.push({ year: academicYear, rotation: rot, pgy: jobs[0].pgy,
+        current: capacities[rot] ?? 1, suggested: assigned.suggested });
+      notices.push({ kind: 'unmet-minimum', rotation: rot, year: academicYear,
+        message: `${rot}: ${capacities[rot]} residents/week is too few to fit everyone — raise it to ${assigned.suggested} or more.` });
+      return;
+    }
+    for (const rot of rotations) {
+      const perWeek = new Array(52).fill(0);
+      for (const j of jobs) assigned.weeks.get(j.uid)!.forEach((w, i) => { if (w === rot) perWeek[i]++; });
+      weeklyCounts.push({ year: academicYear, rotation: rot, min: Math.min(...perWeek), max: Math.max(...perWeek), capacity: capacities[rot] });
+    }
+    for (const j of jobs) {
+      const weekList = assigned.weeks.get(j.uid)!;
+      for (const flag of assigned.flags.get(j.uid) || []) {
+        notices.push({ kind: 'interrupted-block', residentName: j.plan.name, year: academicYear, message: `${j.plan.name} (${j.pgy}, Year ${academicYear}): ${flag}` });
+      }
+      const counts: Record<string, number> = {};
+      const blocks: ResidentPlan['years'][number]['blocks'] = [];
+      const clinicWeeksOut: ResidentPlan['years'][number]['clinicWeeks'] = [];
+      for (let st = 0; st < 52;) {
+        const rot = weekList[st];
+        // Locked block-draft weeks and empty weeks are not this
+        // run's blocks (locked drafts stay untouched on apply).
+        if (!rot || j.locked.weekMap.has(st)) { st++; continue; }
+        let en = st;
+        while (en + 1 < 52 && weekList[en + 1] === rot && !j.locked.weekMap.has(en + 1)) en++;
+        const source = isClinicRotation(rot) ? 'clinic' as const : 'rotation' as const;
+        const b = { rotation: rot, startDate: isoDate(addDays(j.yearStart, st * 7)),
+          endDate: isoDate(addDays(j.yearStart, (en + 1) * 7 - 1)), weeks: en - st + 1, source };
+        blocks.push(b);
+        counts[rot] = (counts[rot] || 0) + b.weeks;
+        if (source === 'clinic') clinicWeeksOut.push({ startDate: b.startDate, endDate: b.endDate, weeks: b.weeks, days: j.myGroup?.days || undefined });
+        st = en + 1;
+      }
+      for (const [rot, want] of Object.entries(j.wants)) {
+        const placed = counts[rot] || 0;
+        if (placed < want) {
+          notices.push({ kind: 'missed-rotation', residentName: j.plan.name, rotation: rot, year: academicYear,
+            message: `${j.plan.name} did not get all of ${rot} — only ${placed} of ${want} weeks could be placed; the other weeks are already filled.` });
+        }
+        const range = j.ranges[rot];
+        if (range && placed > range.max) {
+          notices.push({ kind: 'over-max', residentName: j.plan.name, rotation: rot, year: academicYear,
+            message: `${j.plan.name}: "${rot}" was filled for ${placed} weeks — above its maximum of ${range.max} weeks. Lower the maximum or fill fewer weeks.` });
+        }
+      }
+      if (!blocks.length) {
+        notices.push({ kind: 'missed-rotation', residentName: j.plan.name, year: academicYear,
+          message: `${j.plan.name} got no rotations filled in Year ${academicYear} — every week was already filled or nothing could be placed.` });
+        continue;
+      }
+      for (const [rot, n] of Object.entries(counts)) j.plan.totalCounts[rot] = (j.plan.totalCounts[rot] || 0) + n;
+      j.plan.years.push({ academicYear, pgy: j.pgy, startDate: isoDate(j.yearStart), counts,
+        blocks, clinicWeeks: clinicWeeksOut, overridesApplied: [], fill: [] });
+      noteSavedYear(j.uid, academicYear, counts,
+        weekList.map((w, i) => (j.locked.weekMap.has(i) ? '' : w)));
+    }
+  };
   for (const academicYear of yearsToBuild) {
     const yearStart = yearStartOf(academicYear);
     for (const r of runResidents) {
@@ -636,38 +697,41 @@ async function buildPreview(
       if (opts.mode === 'rotations') {
         // Filling rotations: locked weeks are the 'block' drafts
         // already saved for this year (this run replaces the
-        // 'rotation' and 'clinic' drafts). Only ticked rotations are
-        // filled; each is placed in the weeks still free.
+        // 'rotation' and 'clinic' drafts). Only ticked rotations
+        // are filled, exact totals, staggered inside
+        // residents/week by finalizeRotationJobs (2026-12-29).
         const locked = await loadLockedYear(companyId, uid, academicYear, yearStart, ['block']);
-        const free = new Set<number>();
-        for (let i = 0; i < 52; i++) if (!locked.weekMap.has(i)) free.add(i);
-        const blocks: ResidentPlan['years'][number]['blocks'] = [];
-        const clinicWeeksOut: ResidentPlan['years'][number]['clinicWeeks'] = [];
-        const counts: Record<string, number> = {};
         const ticked = (opts.rotations || []).map(String);
         const specOf = (rot: string): RotationFillSpec | undefined =>
           (opts.rotationSpecs || []).find((s) => s.rotation.toLowerCase() === rot.toLowerCase());
-        for (const rot of ticked) {
+        const counts: Record<string, number> = {};
+        const wants: Record<string, number> = {};
+        const ranges: Record<string, { min: number; max: number }> = {};
+        const allowed: Record<string, Set<number>> = {};
+        let clinicPositions: number[] = [];
+        let clinicNameUsed = '';
+        // Clinic first: cadence positions are fixed.
+        for (const rot of [...ticked.filter(isClinicRotation), ...ticked.filter((t) => !isClinicRotation(t))]) {
           const spec = specOf(rot);
+          const specTargetsMe =
+            !spec || ((spec.pgy === undefined || spec.pgy === pgy) &&
+              (spec.residentIds === undefined || spec.residentIds.includes(uid)));
+          if (!specTargetsMe) continue;
           if (isClinicRotation(rot)) {
-            // Clinic is filled first, on its own, from the group's
-            // cadence — never from a min/max range. A spec naming a
-            // PGY or residents applies only to them; without a group
-            // and without a spec, clinic is simply not for this
-            // resident — no notice, no fill.
-            const specTargetsMe =
-              !spec || ((spec.pgy === undefined || spec.pgy === pgy) &&
-                (spec.residentIds === undefined || spec.residentIds.includes(uid)));
-            if (!specTargetsMe) continue;
+            clinicNameUsed = rot;
             if (!myGroup) {
               if (spec && spec.weeks) {
-                const placed = placeClinicBySpec(rot, spec, yearStart, free, blocks, counts);
-                if (placed < spec.weeks) {
-                  notices.push({
-                    kind: 'missed-rotation', residentName: plan.name, rotation: rot, year: academicYear,
-                    message: `${plan.name} did not get ${rot} — only ${placed} of ${spec.weeks} weeks could be placed in the dates given; the other weeks are already filled.`,
-                  });
+                // Ungrouped clinic by spec: exact weeks inside the
+                // spec window, staggered like any rotation.
+                wants[rot] = spec.weeks;
+                counts[rot] = spec.weeks;
+                const win = new Set<number>();
+                for (let i = 0; i < 52; i++) {
+                  if (locked.weekMap.has(i)) continue;
+                  if (weekInGroupWindow(addDays(yearStart, i * 7), spec.startDate || null, spec.endDate || null, spec.days || null)) win.add(i);
                 }
+                allowed[rot] = win;
+                if (counts[rot] > win.size) counts[rot] = win.size;
               }
               continue;
             }
@@ -678,48 +742,23 @@ async function buildPreview(
                 message: `${plan.name}: ${skippedOutOfWindow} clinic week${skippedOutOfWindow === 1 ? '' : 's'} of clinic group "${myGroup.name}" fall outside the group's dates or days, so they were not placed.`,
               });
             }
-            let placedCount = 0;
             for (const pos of positions) {
-              if (!free.has(pos)) {
+              if (locked.weekMap.has(pos)) {
                 notices.push({
                   kind: 'skipped-clinic-week', residentName: plan.name, rotation: rot, year: academicYear,
                   message: `${plan.name}: clinic week ${pos + 1} of clinic group "${myGroup.name}" was skipped — that week is already filled with ${locked.weekMap.get(pos)}.`,
                 });
                 continue;
               }
-              free.delete(pos);
-              blocks.push({
-                rotation: rot,
-                startDate: isoDate(addDays(yearStart, pos * 7)),
-                endDate: isoDate(addDays(yearStart, (pos + 1) * 7 - 1)),
-                weeks: 1, source: 'clinic',
-              });
-              counts[rot] = (counts[rot] || 0) + 1;
-              placedCount++;
+              clinicPositions.push(pos);
             }
-            // Collapse consecutive clinic weeks for the preview.
-            for (const b of blocks.filter((x) => x.rotation === rot && x.source === 'clinic')) {
-              clinicWeeksOut.push({ startDate: b.startDate, endDate: b.endDate, weeks: b.weeks, days: myGroup.days || undefined });
-            }
-            void placedCount;
+            wants[rot] = clinicPositions.length;
             continue;
           }
-          // Any other rotation: fill its minimum for this PGY (or the
-          // weeks in the spec), in its block length, in the weeks
-          // still free — earliest first, or inside the spec's dates.
-          // A spec naming a PGY or residents applies only to them;
-          // without a spec, a rotation with no minimum for this PGY
-          // is simply not for this resident — no notice, no fill.
-          const specTargetsMe =
-            !spec || ((spec.pgy === undefined || spec.pgy === pgy) &&
-              (spec.residentIds === undefined || spec.residentIds.includes(uid)));
-          if (!specTargetsMe) continue;
           const inRules = rules.weeks[pgy]?.[rot] || rules.weeks[pgy]?.[Object.keys(rules.weeks[pgy] || {}).find((k) => k.toLowerCase() === rot.toLowerCase()) || ''];
           const range = inRules ? asRange(inRules) : { min: 0, max: 52 };
           let want = spec?.weeks ?? range.min;
-          // ACGME maximums are hard caps in every autofill door
-          // (Deepika, 2026-12-28): night float 8/yr and 16 total,
-          // critical care 24 total, vacation/elective 12 total.
+          // ACGME maximums are hard caps in every autofill door.
           const saved = { ...savedOtherCounts(uid) };
           for (const [n, c] of Object.entries(locked.counts)) saved[n] = (saved[n] || 0) + c;
           const capRemaining = isNightFloatRotation(rot)
@@ -736,65 +775,30 @@ async function buildPreview(
             });
             want = Math.max(0, capRemaining);
           }
-          if (!spec && want <= 0) continue; // not for this PGY — skip silently
-          const blockLen = blockLengthOf(rules.blockLengths || {}, rot, pgy);
-          // Restrict to the spec's date window when given.
-          const windowFree = new Set<number>();
+          if (!spec && want <= 0) continue;
+          wants[rot] = want;
+          ranges[rot] = range;
+          counts[rot] = want;
           if (spec?.startDate || spec?.endDate) {
-            for (const idx of free) {
-              const monday = addDays(yearStart, idx * 7);
-              if (weekInGroupWindow(monday, spec.startDate || null, spec.endDate || null, spec.days || null)) windowFree.add(idx);
+            const win = new Set<number>();
+            for (let i = 0; i < 52; i++) {
+              if (locked.weekMap.has(i) || clinicPositions.includes(i)) continue;
+              if (weekInGroupWindow(addDays(yearStart, i * 7), spec.startDate || null, spec.endDate || null, spec.days || null)) win.add(i);
             }
-          } else {
-            for (const idx of free) windowFree.add(idx);
-          }
-          const { blocks: placedBlocks, placed } = placeRotationWeeks(rot, want, blockLen, windowFree);
-          for (const pb of placedBlocks) {
-            for (let k = 0; k < pb.weeks; k++) free.delete(pb.startWeek + k);
-            blocks.push({
-              rotation: rot,
-              startDate: isoDate(addDays(yearStart, pb.startWeek * 7)),
-              endDate: isoDate(addDays(yearStart, (pb.startWeek + pb.weeks) * 7 - 1)),
-              weeks: pb.weeks, source: 'rotation',
-            });
-            counts[rot] = (counts[rot] || 0) + pb.weeks;
-          }
-          if (placed < want) {
-            notices.push({
-              kind: 'missed-rotation', residentName: plan.name, rotation: rot, year: academicYear,
-              message: `${plan.name} did not get all of ${rot} — only ${placed} of ${want} weeks could be placed${spec?.startDate || spec?.endDate ? ' in the dates given' : ''}; the other weeks are already filled.`,
-            });
-          }
-          // A fill above the rotation's maximum is notified, not
-          // silently kept: the director asked for these weeks (or
-          // the minimum says so) and the maximum says otherwise.
-          if ((counts[rot] || 0) > range.max) {
-            notices.push({
-              kind: 'over-max', residentName: plan.name, rotation: rot, year: academicYear,
-              message: `${plan.name}: "${rot}" was filled for ${counts[rot]} weeks — above its maximum of ${range.max} weeks. Lower the maximum or fill fewer weeks.`,
-            });
+            allowed[rot] = win;
+            if (counts[rot] > win.size) counts[rot] = win.size;
           }
         }
-        if (!blocks.length) {
-          notices.push({
-            kind: 'missed-rotation', residentName: plan.name, year: academicYear,
-            message: `${plan.name} got no rotations filled in Year ${academicYear} — every week was already filled or nothing could be placed.`,
-          });
-          continue;
+        // Trim to the weeks actually free (locked + clinic fixed),
+        // ticked order first — shortfalls are noticed in finalize.
+        let room = 52 - locked.weekMap.size - clinicPositions.length;
+        for (const rot of ticked) {
+          if (!counts[rot]) continue;
+          if (counts[rot] > room) counts[rot] = Math.max(0, room);
+          room -= counts[rot];
         }
-        const weekList: string[] = new Array(52).fill('');
-        for (const b of blocks) {
-          const idx = Math.round((new Date(b.startDate + 'T12:00:00Z').getTime() - yearStart.getTime()) / (7 * 24 * 60 * 60 * 1000));
-          for (let k = 0; k < b.weeks; k++) weekList[idx + k] = b.rotation;
-        }
-        for (const [rot, n] of Object.entries(counts)) plan.totalCounts[rot] = (plan.totalCounts[rot] || 0) + n;
-        plan.years.push({
-          academicYear, pgy, startDate: isoDate(yearStart), counts,
-          blocks: [...blocks].sort((a, b) => a.startDate.localeCompare(b.startDate)),
-          clinicWeeks: clinicWeeksOut,
-          overridesApplied: [], fill: [],
-        });
-        noteSavedYear(uid, academicYear, counts, weekList);
+        rotationJobs.push({ plan, uid, pgy, counts, clinicPositions, clinicNameUsed,
+          locked, allowed, wants, ranges, myGroup, yearStart });
         continue;
       }
 
@@ -918,6 +922,7 @@ async function buildPreview(
         locked, applied, myGroup, yearStart });
     }
     finalizeBlockJobs(academicYear);
+    finalizeRotationJobs(academicYear);
   }
   for (const g of overflowGroups.values()) {
     notices.push({
@@ -1019,32 +1024,6 @@ async function buildPreview(
   const keptPlans = plans.filter((p) => p.years.length);
   return { ok: true, failures: [], plans: keptPlans, allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts };
 }
-
-/** Place clinic for an ungrouped resident from a spec (dates + weeks).
- * Returns how many weeks were placed. */
-function placeClinicBySpec(
-  rotation: string, spec: RotationFillSpec, yearStart: Date, free: Set<number>,
-  blocks: ResidentPlan['years'][number]['blocks'], counts: Record<string, number>,
-): number {
-  const windowFree = new Set<number>();
-  for (const idx of free) {
-    const monday = addDays(yearStart, idx * 7);
-    if (weekInGroupWindow(monday, spec.startDate || null, spec.endDate || null, spec.days || null)) windowFree.add(idx);
-  }
-  const { blocks: placedBlocks, placed } = placeRotationWeeks(rotation, spec.weeks || 0, 1, windowFree);
-  for (const pb of placedBlocks) {
-    for (let k = 0; k < pb.weeks; k++) free.delete(pb.startWeek + k);
-    blocks.push({
-      rotation,
-      startDate: isoDate(addDays(yearStart, pb.startWeek * 7)),
-      endDate: isoDate(addDays(yearStart, (pb.startWeek + pb.weeks) * 7 - 1)),
-      weeks: pb.weeks, source: 'clinic',
-    });
-    counts[rotation] = (counts[rotation] || 0) + pb.weeks;
-  }
-  return placed;
-}
-
 
 /** Clinic weeks already spoken for by each PGY's groups' cadences
  * (Deepika, 2026-12-10 — clinic has NO min/max, so the range check
