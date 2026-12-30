@@ -54,6 +54,10 @@ import {
   fillYearRanges,
   buildYearPlan,
   assignStaggered,
+  flexibleCohort,
+  FlexFixChoice,
+  FlexQuestion,
+  FlexApplied,
   capacityOf,
   blockLengthOf,
   acgmePerYearCap,
@@ -235,6 +239,10 @@ async function buildPreview(
     rotationSpecs?: RotationFillSpec[];
     /** Her Preview extra-week choices, keyed "year|weeks" -> rotation. */
     extraChoices?: Record<string, string>;
+    /** Her Preview fix choices when a range cannot fit residents/week
+     * (Deepika, 2026-12-29), keyed "year|rotation". Preview/draft
+     * only — saved rules are never changed by a choice. */
+    fixChoices?: Record<string, FlexFixChoice>;
   },
 ): Promise<{
   ok: boolean;
@@ -253,10 +261,14 @@ async function buildPreview(
   /** Extra-week questions for Preview only (Deepika, 2026-12-28). */
   extraQuestions: { year: number; weeks: number; residentCount: number; names: string[];
     options: { rotation: string; disabled: boolean; reason?: string }[] }[];
-  /** Residents/week too low to fit (Deepika, 2026-12-28) — Preview asks to raise it. */
-  capacityQuestions: { year: number; rotation: string; pgy: string; current: number; suggested: number }[];
+  /** Range cannot fit residents/week (Deepika, 2026-12-29) —
+   * Preview asks A raise / B lower + pick receivers / C widen. */
+  capacityQuestions: (FlexQuestion & { year: number; pgy: string })[];
   /** Short weekly counts summary for Preview: rotation -> min–max residents/week + capacity. */
   weeklyCounts: { year: number; rotation: string; min: number; max: number; capacity: number }[];
+  /** Short totals per rotation for Preview. */
+  rotationTotals: { year: number; rotation: string; total: number; perResidentMin: number; perResidentMax: number }[];
+  appliedFixes: (FlexApplied & { year: number })[];
 }> {
   const rules = await loadProgramRules(companyId);
   const failures: string[] = [];
@@ -264,7 +276,7 @@ async function buildPreview(
   const warnings: string[] = [];
   const residents = await companyResidents(companyId);
   let residentCounts = countResidentsByPgy(residents);
-  const empty = { ok: false, failures, plans: [] as ResidentPlan[], allResidents: [] as { userId: string; name: string; startPgy: string; clinicGroup: ResidentPlan['clinicGroup']; yearsBuiltFor: number[] }[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[], extraQuestions: [] as { year: number; weeks: number; residentCount: number; names: string[]; options: { rotation: string; disabled: boolean; reason?: string }[] }[], capacityQuestions: [] as { year: number; rotation: string; pgy: string; current: number; suggested: number }[], weeklyCounts: [] as { year: number; rotation: string; min: number; max: number; capacity: number }[] };
+  const empty = { ok: false, failures, plans: [] as ResidentPlan[], allResidents: [] as { userId: string; name: string; startPgy: string; clinicGroup: ResidentPlan['clinicGroup']; yearsBuiltFor: number[] }[], notices, warnings, residents, residentCounts, yearsBuilt: [] as number[], yearsSkipped: [] as { year: number; reason: string }[], extraQuestions: [] as { year: number; weeks: number; residentCount: number; names: string[]; options: { rotation: string; disabled: boolean; reason?: string }[] }[], capacityQuestions: [] as (FlexQuestion & { year: number; pgy: string })[], weeklyCounts: [] as { year: number; rotation: string; min: number; max: number; capacity: number }[], rotationTotals: [] as { year: number; rotation: string; total: number; perResidentMin: number; perResidentMax: number }[], appliedFixes: [] as (FlexApplied & { year: number })[] };
   if (!residents.length) {
     failures.push('No residents with a PGY-1, PGY-2 or PGY-3 job role were found — add residents with PGY job roles first.');
     return empty;
@@ -497,18 +509,21 @@ async function buildPreview(
     return p;
   };
 
-  const capacityQuestions: { year: number; rotation: string; pgy: string; current: number; suggested: number }[] = [];
+  const capacityQuestions: (FlexQuestion & { year: number; pgy: string })[] = [];
   const weeklyCounts: { year: number; rotation: string; min: number; max: number; capacity: number }[] = [];
+  const rotationTotals: { year: number; rotation: string; total: number; perResidentMin: number; perResidentMax: number }[] = [];
+  const appliedFixes: (FlexApplied & { year: number })[] = [];
   type BlockJob = { plan: ResidentPlan; uid: string; pgy: string; filled: Awaited<ReturnType<typeof fillYearRanges>>;
     clinicPositions: number[]; locked: Awaited<ReturnType<typeof loadLockedYear>>;
-    applied: RuleOverride[]; myGroup: ClinicGroup | null; yearStart: Date };
+    applied: RuleOverride[]; myGroup: ClinicGroup | null; yearStart: Date;
+    mins: Record<string, number>; maxes: Record<string, number>; hardMax: Record<string, number> };
   let blockJobs: BlockJob[] = [];
   const finalizeBlockJobs = (academicYear: number): void => {
     if (!blockJobs.length) return;
     const jobs = blockJobs; blockJobs = [];
     const rotations = [...new Set(jobs.flatMap((j) => [...Object.keys(j.filled.counts), ...Object.keys(j.locked.counts)]
       .filter((r) => (j.filled.counts[r] || 0) + (j.locked.counts[r] || 0) > 0)))];
-    const capacities: Record<string, number> = {};
+    let capacities: Record<string, number> = {};
     for (const rot of rotations) {
       let cap = Infinity;
       for (const pgy of [...new Set(jobs.map((j) => j.pgy))]) {
@@ -518,10 +533,72 @@ async function buildPreview(
       }
       capacities[rot] = cap;
     }
+    // Flexible inside her rules first (Deepika, 2026-12-29): weeks
+    // vary inside min–max to fit residents/week. Only when the
+    // range itself cannot fit does Preview ask A/B/C — her choice
+    // applies to this Preview/draft only, saved rules unchanged.
+    const flex = flexibleCohort(
+      jobs.map((j) => ({
+        key: j.uid, counts: j.filled.counts, lockedCounts: j.locked.counts,
+        mins: j.mins, maxes: j.maxes, hardMax: j.hardMax,
+        pendingExtra: j.filled.pendingExtra?.weeks || 0,
+      })),
+      capacities, rotations,
+      Object.fromEntries(Object.entries(opts.fixChoices || {})
+        .filter(([k]) => k.startsWith(`${academicYear}|`))
+        .map(([k, v]) => [k.slice(String(academicYear).length + 1), v])),
+    );
+    capacities = flex.capacities;
+    for (const j of jobs) {
+      j.filled.counts = flex.counts.get(j.uid)!;
+      const left = flex.pendingExtra.get(j.uid) || 0;
+      if (!left) j.filled.pendingExtra = undefined;
+      // Fill lines follow the flexible counts.
+      for (const f of j.filled.fill) {
+        if (f.rotation === clinicName) continue;
+        f.final = (j.filled.counts[f.rotation] || 0) + (j.locked.counts[f.rotation] || 0);
+        f.added = f.final - f.min;
+      }
+    }
+    for (const a of flex.applied) {
+      appliedFixes.push({ ...a, year: academicYear });
+      notices.push({ kind: 'over-max', rotation: a.rotation, year: academicYear,
+        message: a.option === 'raise'
+          ? `${a.rotation}: ${a.capacity} residents/week for this Preview only — saved rules unchanged.`
+          : `${a.rotation}: ${a.option === 'lower' ? `${a.lowerTo} weeks each` : `widened to ${a.lowerTo}–${Math.max(...jobs.map((j) => j.maxes[a.rotation] ?? a.lowerTo!))} weeks each`} at ${capacities[a.rotation]} residents/week; ${a.freedWeeks} freed weeks to ${(a.receivers || []).join(', ')} — you chose it in Preview, saved rules unchanged.` });
+    }
+    if (flex.rebalanced > 0 && !flex.applied.length) {
+      notices.push({ kind: 'uneven-block', year: academicYear,
+        message: `Weeks varied inside your min–max ranges to fit residents/week (Year ${academicYear}).` });
+    }
+    if (flex.questions.length) {
+      for (const q of flex.questions) {
+        capacityQuestions.push({ ...q, year: academicYear, pgy: jobs[0].pgy });
+        notices.push({ kind: 'unmet-minimum', rotation: q.rotation, year: academicYear,
+          message: `${q.rotation}: ${q.residents} residents × ${q.weeksEach} weeks = ${q.demand} weeks; ${q.current}/week fits ${q.slots}. Choose a fix in Preview.` });
+      }
+      return;
+    }
+    // Extra weeks still unchosen: those residents wait for her
+    // choice (existing Preview question); the rest build.
+    const buildJobs = jobs.filter((j) => !j.filled.pendingExtra);
+    for (const j of jobs) {
+      if (!j.filled.pendingExtra) continue;
+      const key = `${academicYear}|${j.filled.pendingExtra.weeks}`;
+      let g = extraQuestionGroups.get(key);
+      if (!g) { g = { year: academicYear, weeks: j.filled.pendingExtra.weeks, names: [], options: new Map() }; extraQuestionGroups.set(key, g); }
+      g.names.push(j.plan.name);
+      for (const o of j.filled.pendingExtra.options) {
+        const prev = g.options.get(o.rotation);
+        if (!prev) g.options.set(o.rotation, { ...o });
+        else if (o.disabled && !prev.disabled) { prev.disabled = true; prev.reason = o.reason; }
+      }
+    }
+    if (!buildJobs.length) return;
     const assigned = assignStaggered(
       // Locked rotation counts are placed too, re-staggered: their
       // old positions (everyone at once) are not fixed.
-      jobs.map((j) => {
+      buildJobs.map((j) => {
         const counts: Record<string, number> = { ...j.filled.counts };
         for (const [rot, n] of Object.entries(j.locked.counts)) counts[rot] = (counts[rot] || 0) + n;
         return { key: j.uid, counts, clinicPositions: j.clinicPositions, locked: new Map<number, string>(), pgy: j.pgy };
@@ -529,21 +606,38 @@ async function buildPreview(
       capacities, clinicName, rules.blockLengths || {});
     if ('failedRotation' in assigned) {
       const rot = assigned.failedRotation;
-      const pgy = jobs[0].pgy;
-      capacityQuestions.push({ year: academicYear, rotation: rot, pgy, current: capacities[rot] ?? 1, suggested: assigned.suggested });
+      const demand = buildJobs.reduce((t, j) => t + (j.filled.counts[rot] || 0) + (j.locked.counts[rot] || 0), 0);
+      capacityQuestions.push({
+        year: academicYear, rotation: rot, pgy: jobs[0].pgy,
+        current: capacities[rot] ?? 1, suggested: assigned.suggested,
+        residents: buildJobs.length,
+        weeksEach: Math.max(...buildJobs.map((j) => (j.filled.counts[rot] || 0) + (j.locked.counts[rot] || 0)), 0),
+        demand, slots: (capacities[rot] ?? 1) * 52,
+        lowerTo: Math.floor(((capacities[rot] ?? 1) * 52) / Math.max(1, buildJobs.length)),
+        widenMin: Math.floor(((capacities[rot] ?? 1) * 52) / Math.max(1, buildJobs.length)),
+        widenMax: Math.max(...buildJobs.map((j) => j.maxes[rot] ?? 0), 0),
+        freedWeeks: 0, receivers: [],
+      });
       notices.push({ kind: 'unmet-minimum', rotation: rot, year: academicYear,
         message: `${rot}: ${capacities[rot]} residents/week is too few to fit everyone — raise it to ${assigned.suggested} or more.` });
       return;
     }
     for (const rot of rotations) {
       const perWeek = new Array(52).fill(0);
-      for (const j of jobs) for (const w of assigned.weeks.get(j.uid)!) if (w === rot) perWeek[assigned.weeks.get(j.uid)!.indexOf(w)]++;
-      // recount properly by index
-      perWeek.fill(0);
-      for (const j of jobs) assigned.weeks.get(j.uid)!.forEach((w, i) => { if (w === rot) perWeek[i]++; });
+      for (const j of buildJobs) assigned.weeks.get(j.uid)!.forEach((w, i) => { if (w === rot) perWeek[i]++; });
       weeklyCounts.push({ year: academicYear, rotation: rot, min: Math.min(...perWeek), max: Math.max(...perWeek), capacity: capacities[rot] });
+      const each = buildJobs.map((j) => (j.filled.counts[rot] || 0) + (j.locked.counts[rot] || 0));
+      rotationTotals.push({ year: academicYear, rotation: rot,
+        total: each.reduce((a, n) => a + n, 0),
+        perResidentMin: Math.min(...each), perResidentMax: Math.max(...each) });
     }
-    for (const j of jobs) {
+    {
+      const each = buildJobs.map((j) => j.clinicPositions.length);
+      if (each.some((n) => n > 0)) rotationTotals.push({ year: academicYear, rotation: clinicName,
+        total: each.reduce((a, n) => a + n, 0),
+        perResidentMin: Math.min(...each), perResidentMax: Math.max(...each) });
+    }
+    for (const j of buildJobs) {
       const weekList = assigned.weeks.get(j.uid)!;
       for (const flag of assigned.flags.get(j.uid) || []) {
         notices.push({ kind: 'interrupted-block', residentName: j.plan.name, year: academicYear, message: `${j.plan.name} (${j.pgy}, Year ${academicYear}): ${flag}` });
@@ -617,6 +711,14 @@ async function buildPreview(
       }
       capacities[rot] = cap;
     }
+    // Her Preview raise choice applies to this Preview/draft only.
+    for (const rot of rotations) {
+      const choice = (opts.fixChoices || {})[`${academicYear}|${rot}`];
+      if (choice?.option === 'raise' && Number.isInteger(choice.capacity) && (choice.capacity as number) >= 1 && (choice.capacity as number) <= 200) {
+        capacities[rot] = choice.capacity as number;
+        appliedFixes.push({ year: academicYear, rotation: rot, option: 'raise', capacity: capacities[rot] });
+      }
+    }
     // Clinic cadence is fixed by the groups — never capacity-moved.
     const clinicCapName = jobs.find((j) => j.clinicNameUsed)?.clinicNameUsed || clinicName;
     capacities[clinicCapName] = Math.max(jobs.length, 1);
@@ -626,8 +728,16 @@ async function buildPreview(
       capacities, clinicCapName, rules.blockLengths || {});
     if ('failedRotation' in assigned) {
       const rot = assigned.failedRotation;
+      const demand = jobs.reduce((t, j) => t + (j.counts[rot] || 0) + (j.locked.counts[rot] || 0), 0);
       capacityQuestions.push({ year: academicYear, rotation: rot, pgy: jobs[0].pgy,
-        current: capacities[rot] ?? 1, suggested: assigned.suggested });
+        current: capacities[rot] ?? 1, suggested: assigned.suggested,
+        residents: jobs.length,
+        weeksEach: Math.max(...jobs.map((j) => (j.counts[rot] || 0) + (j.locked.counts[rot] || 0)), 0),
+        demand, slots: (capacities[rot] ?? 1) * 52,
+        lowerTo: Math.floor(((capacities[rot] ?? 1) * 52) / Math.max(1, jobs.length)),
+        widenMin: Math.floor(((capacities[rot] ?? 1) * 52) / Math.max(1, jobs.length)),
+        widenMax: Math.max(...jobs.map((j) => j.ranges[rot]?.max ?? 0), 0),
+        freedWeeks: 0, receivers: [] });
       notices.push({ kind: 'unmet-minimum', rotation: rot, year: academicYear,
         message: `${rot}: ${capacities[rot]} residents/week is too few to fit everyone — raise it to ${assigned.suggested} or more.` });
       return;
@@ -900,26 +1010,24 @@ async function buildPreview(
         if (f?.overMax) for (const o of f.overMax) notices.push({ kind: 'over-max', residentName: plan.name, rotation: o.rotation, year: academicYear, message: `${plan.name}: "${o.rotation}" already has ${o.locked} filled weeks — above its maximum of ${o.max}. Lower the maximum or clear those filled weeks.` });
         continue;
       }
-      if (filled.pendingExtra) {
-        // Preview asks where the extra weeks go (Deepika,
-        // 2026-12-28) — this resident-year is not built until she
-        // chooses; grouped by year + extra-week count.
-        const key = `${academicYear}|${filled.pendingExtra.weeks}`;
-        let g = extraQuestionGroups.get(key);
-        if (!g) { g = { year: academicYear, weeks: filled.pendingExtra.weeks, names: [], options: new Map() }; extraQuestionGroups.set(key, g); }
-        g.names.push(plan.name);
-        for (const o of filled.pendingExtra.options) {
-          const prev = g.options.get(o.rotation);
-          if (!prev) g.options.set(o.rotation, { ...o });
-          else if (o.disabled && !prev.disabled) { prev.disabled = true; prev.reason = o.reason; }
-        }
-        continue;
+      // Pending extra weeks join the cohort (Deepika, 2026-12-29):
+      // a B/C fix choice covers freed + extra weeks together; with
+      // no fix needed the extra-week question is asked as before.
+      const savedOther = singleYear ? {} : savedOtherCounts(uid);
+      const hardMax: Record<string, number> = {};
+      for (const rot of Object.keys(mins)) {
+        const perYear = acgmePerYearCap(rot);
+        let hard = perYear === null ? Infinity : perYear;
+        if (isNightFloatRotation(rot)) hard = Math.min(hard, 16 - Object.entries(savedOther).filter(([n]) => isNightFloatRotation(n)).reduce((t, [, n]) => t + n, 0));
+        if (isIcuRotation(rot)) hard = Math.min(hard, 24 - Object.entries(savedOther).filter(([n]) => isIcuRotation(n)).reduce((t, [, n]) => t + n, 0));
+        if (/^vacation$/i.test(rot) || /^elective$/i.test(rot)) hard = Math.min(hard, 12 - (savedOther[rot] || 0));
+        hardMax[rot] = Math.max(0, hard);
       }
       // Staggered cohort placement (Deepika, 2026-12-28): collect
       // every resident first, then assign blocks across the year
       // inside residents/week — never everyone at once.
       blockJobs.push({ plan, uid, pgy, filled, clinicPositions: clinicPositions || [],
-        locked, applied, myGroup, yearStart });
+        locked, applied, myGroup, yearStart, mins, maxes, hardMax });
     }
     finalizeBlockJobs(academicYear);
     finalizeRotationJobs(academicYear);
@@ -974,12 +1082,12 @@ async function buildPreview(
   const yearsBuilt = [...new Set(plans.flatMap((p) => p.years.map((y) => y.academicYear)))].sort();
   if (!plans.some((p) => p.years.length) && (extraQuestions.length || capacityQuestions.length) && !failures.length) {
     // Nothing built yet only because Preview must ask first.
-    return { ok: true, failures: [], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: [] as number[] })), notices, warnings, residents, residentCounts, yearsBuilt: [...new Set(extraQuestions.map((q) => q.year))], yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts };
+    return { ok: true, failures: [], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: [] as number[] })), notices, warnings, residents, residentCounts, yearsBuilt: [...new Set([...extraQuestions.map((q) => q.year), ...capacityQuestions.map((q) => q.year)])], yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts, rotationTotals, appliedFixes };
   }
   if (!plans.some((p) => p.years.length)) {
     // Nothing could be built at all — the run failed, not just
     // flagged. The notices already name what was not possible.
-    return { ok: false, failures: failures.length ? failures : ['Nothing could be built — see the notices for what was not possible.'], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: [], yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts };
+    return { ok: false, failures: failures.length ? failures : ['Nothing could be built — see the notices for what was not possible.'], plans: [], allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: [], yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts, rotationTotals, appliedFixes };
   }
   // The 3-year picture (Deepika, 2026-12-10 — the three yearly
   // schedules together): caps (ICU 6 months, night float 4 months
@@ -1022,7 +1130,7 @@ async function buildPreview(
   dedupeNotices();
   const finalYearsBuilt = [...new Set(plans.flatMap((p) => p.years.map((y) => y.academicYear)))].sort();
   const keptPlans = plans.filter((p) => p.years.length);
-  return { ok: true, failures: [], plans: keptPlans, allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts };
+  return { ok: true, failures: [], plans: keptPlans, allResidents: plans.map((p) => ({ userId: p.userId, name: p.name, startPgy: p.startPgy, clinicGroup: p.clinicGroup, yearsBuiltFor: p.years.map((y) => y.academicYear) })), notices, warnings, residents, residentCounts, yearsBuilt: finalYearsBuilt, yearsSkipped, extraQuestions, capacityQuestions, weeklyCounts, rotationTotals, appliedFixes };
 }
 
 /** Clinic weeks already spoken for by each PGY's groups' cadences
@@ -1314,6 +1422,7 @@ function parseAutofillBody(req: Request): { ok: boolean; error?: string; opts?: 
   startDate: string; endDate: string; mode: 'rotations' | 'blocks';
   years: number[]; rotations: string[]; rotationSpecs: RotationFillSpec[];
   extraChoices: Record<string, string>;
+  fixChoices: Record<string, FlexFixChoice>;
 } } {
   const startDate = String(req.body?.startDate || '');
   const endDate = String(req.body?.endDate || '');
@@ -1356,7 +1465,29 @@ function parseAutofillBody(req: Request): { ok: boolean; error?: string; opts?: 
       if (/^[123]\|\d{1,2}$/.test(k) && typeof v === 'string' && v.trim()) extraChoices[k] = v.trim();
     }
   }
-  return { ok: true, opts: { startDate, endDate, mode, years, rotations, rotationSpecs, extraChoices } };
+  const fixChoices: Record<string, FlexFixChoice> = {};
+  if (req.body?.fixChoices && typeof req.body.fixChoices === 'object') {
+    for (const [k, v] of Object.entries(req.body.fixChoices)) {
+      if (!/^[123]\|.{1,120}$/.test(k) || !v || typeof v !== 'object') continue;
+      const c = v as any;
+      if (!['raise', 'lower', 'widen'].includes(c.option)) continue;
+      const choice: FlexFixChoice = { option: c.option };
+      if (c.capacity !== undefined) {
+        const n = Number(c.capacity);
+        if (!Number.isInteger(n) || n < 1 || n > 200) return { ok: false, error: 'Residents/week must be a whole number from 1 to 200.' };
+        choice.capacity = n;
+      }
+      if (c.receivers !== undefined) {
+        if (!Array.isArray(c.receivers) || c.receivers.length > 20
+          || c.receivers.some((x: any) => typeof x !== 'string' || !x.trim())) {
+          return { ok: false, error: 'Pick rotations for the freed weeks.' };
+        }
+        choice.receivers = c.receivers.map((x: string) => x.trim());
+      }
+      fixChoices[k] = choice;
+    }
+  }
+  return { ok: true, opts: { startDate, endDate, mode, years, rotations, rotationSpecs, extraChoices, fixChoices } };
 }
 
 function previewResponse(result: Awaited<ReturnType<typeof buildPreview>>) {
@@ -1372,6 +1503,8 @@ function previewResponse(result: Awaited<ReturnType<typeof buildPreview>>) {
     extraQuestions: result.extraQuestions,
     capacityQuestions: result.capacityQuestions,
     weeklyCounts: result.weeklyCounts,
+    rotationTotals: result.rotationTotals,
+    appliedFixes: result.appliedFixes,
     // Maximum-above-ACGME-maximum notifications ride along with the
     // preview (they do not block the run).
     warnings: result.warnings,
@@ -1429,7 +1562,7 @@ router.post('/autofill/apply', requireRole('owner', 'scheduler'), async (req: Re
       return;
     }
     if (result.capacityQuestions.length) {
-      res.status(400).json({ ok: false, failures: ['Raise residents/week in Preview first.'], notices: result.notices, warnings: result.warnings, yearsSkipped: result.yearsSkipped, capacityQuestions: result.capacityQuestions });
+      res.status(400).json({ ok: false, failures: ['Raise residents/week or choose a fix in Preview first.'], notices: result.notices, warnings: result.warnings, yearsSkipped: result.yearsSkipped, capacityQuestions: result.capacityQuestions });
       return;
     }
     if (result.extraQuestions.length) {

@@ -3578,6 +3578,7 @@
           }
         }
         var extraChoices = {};
+        var fixChoices = {};
         function autofillBody() {
           return {
             startDate: ($('rd-start') || {}).value || '',
@@ -3587,6 +3588,7 @@
             rotations: mode() === 'rotations' ? gatherFillRotations() : [],
             rotationSpecs: [],
             extraChoices: extraChoices,
+            fixChoices: fixChoices,
           };
         }
         function load() {
@@ -3822,14 +3824,50 @@
                   '</button>';
               }).join('') + '</div></div>';
           });
+          // Range cannot fit residents/week (Deepika, 2026-12-29):
+          // short math, then A raise / B lower + pick where freed
+          // weeks go / C widen. This Preview only — saved rules
+          // are never changed by a choice here.
           (d.capacityQuestions || []).forEach(function (q) {
-            html += '<div class="rd-prev-extra"><p class="rd-prev-extra-q">' +
-              esc(q.rotation + ': how many residents per week? ' + q.current + ' is too few.') + '</p>' +
-              '<div class="rd-prev-extra-opts"><input type="number" min="1" max="200" step="1" value="' + q.suggested +
-              '" data-rd-cap-q="' + esc(q.rotation) + '" data-rd-cap-q-pgy="' + esc(q.pgy) +
-              '" style="width:64px;padding:0.4rem;border:1px solid var(--border);border-radius:6px;text-align:center">' +
-              '<button type="button" class="btn" data-rd-cap-use="' + esc(q.rotation) + '">Use and Preview again</button></div></div>';
+            html += '<div class="rd-prev-extra" data-rd-fix-q="' + esc(q.rotation) + '" data-rd-fix-year="' + q.year + '">' +
+              '<p class="rd-prev-extra-q">' + esc(q.rotation + ' does not fit: ' +
+                q.residents + ' residents × ' + q.weeksEach + ' weeks = ' + q.demand +
+                ' weeks. ' + q.current + '/week fits ' + q.slots + '.') + '</p>' +
+              (q.error ? '<p class="rd-prev-note">' + esc(q.error) + '</p>' : '') +
+              '<div class="rd-prev-extra-opts">' +
+              '<button type="button" class="btn" data-rd-fix-raise="' + esc(q.rotation) +
+                '" data-rd-fix-year="' + q.year + '" data-rd-fix-cap="' + q.suggested + '">' +
+                esc('Raise ' + q.rotation + ' to ' + q.suggested + '/week') + '</button></div>';
+            if (q.receivers && q.receivers.length) {
+              html += '<p style="margin:12px 0 6px;font-weight:600">' +
+                esc('Keep ' + q.current + '/week. Freed weeks go to:') + '</p>' +
+                '<div class="rd-prev-extra-opts">' +
+                q.receivers.map(function (o) {
+                  return '<label style="display:flex;gap:6px;align-items:center;border:1px solid var(--border);border-radius:8px;padding:6px 10px' +
+                    (o.disabled ? ';opacity:0.55' : '') + '">' +
+                    '<input type="checkbox" data-rd-fix-recv="' + esc(o.rotation) + '"' +
+                    (o.disabled ? ' disabled' : '') + '> ' + esc(o.rotation) +
+                    ' <span class="rd-prev-extra-why">(' +
+                    esc(o.disabled && o.reason ? o.reason : 'room ' + o.room + ' weeks') + ')</span></label>';
+                }).join('') + '</div>' +
+                '<div class="rd-prev-extra-opts" style="margin-top:10px">' +
+                '<button type="button" class="btn" data-rd-fix-lower="' + esc(q.rotation) +
+                  '" data-rd-fix-year="' + q.year + '">' +
+                  esc(q.rotation + ' ' + q.lowerTo + ' weeks each') + '</button>' +
+                '<button type="button" class="btn-secondary" data-rd-fix-widen="' + esc(q.rotation) +
+                  '" data-rd-fix-year="' + q.year + '">' +
+                  esc('Widen ' + q.rotation + ' to ' + q.widenMin + '–' + q.widenMax + ' weeks') + '</button>' +
+                '</div>';
+            }
+            html += '<p class="rd-prev-extra-why" style="margin:10px 0 0">This Preview only — your saved rules do not change.</p></div>';
           });
+          if (d.rotationTotals && d.rotationTotals.length) {
+            html += '<p class="rd-prev-totals">Totals: ' + esc(d.rotationTotals.map(function (t) {
+              return t.rotation + ' ' + t.total + ' (' +
+                (t.perResidentMin === t.perResidentMax ? t.perResidentMin : t.perResidentMin + '–' + t.perResidentMax) +
+                ' each)';
+            }).join(' · ')) + '</p>';
+          }
           if (d.weeklyCounts && d.weeklyCounts.length) {
             html += '<p class="rd-prev-totals">Residents/week: ' + esc(d.weeklyCounts.map(function (w) {
               return w.rotation + ' ' + (w.min === w.max ? w.max : w.min + '–' + w.max) + ' (max ' + w.capacity + ')';
@@ -3962,19 +4000,33 @@
         var previewBtn = $('rd-af-preview');
         if (previewBtn) previewBtn.addEventListener('click', function () {
           extraChoices = {};
+          fixChoices = {};
           runPreview();
         });
         var prevBox = $('rd-af-preview-box');
         if (prevBox) prevBox.addEventListener('click', function (ev) {
-          var capBtn = ev.target.closest ? ev.target.closest('button[data-rd-cap-use]') : null;
-          if (capBtn) {
-            var rot = capBtn.getAttribute('data-rd-cap-use');
-            var qInp = prevBox.querySelector('input[data-rd-cap-q="' + rot + '"]');
-            var pgy = qInp ? qInp.getAttribute('data-rd-cap-q-pgy') : 'PGY-1';
-            var cell = document.querySelector('input[data-rd-cap="' + rot + '"][data-rd-cap-pgy="' + pgy + '"]');
-            if (cell && qInp) cell.value = qInp.value;
-            var sb = $('rd-save-btn'); if (sb) sb.click();
-            setTimeout(runPreview, 900);
+          // A/B/C fix choice (2026-12-29): rebuild Preview with the
+          // choice. Nothing is saved to her rules here.
+          var raiseBtn = ev.target.closest ? ev.target.closest('button[data-rd-fix-raise]') : null;
+          if (raiseBtn) {
+            fixChoices[raiseBtn.getAttribute('data-rd-fix-year') + '|' + raiseBtn.getAttribute('data-rd-fix-raise')] =
+              { option: 'raise', capacity: Number(raiseBtn.getAttribute('data-rd-fix-cap')) };
+            runPreview();
+            return;
+          }
+          var fixBtn = ev.target.closest
+            ? (ev.target.closest('button[data-rd-fix-lower]') || ev.target.closest('button[data-rd-fix-widen]')) : null;
+          if (fixBtn) {
+            var isLower = fixBtn.hasAttribute('data-rd-fix-lower');
+            var rotName = fixBtn.getAttribute(isLower ? 'data-rd-fix-lower' : 'data-rd-fix-widen');
+            var qBox = fixBtn.closest('[data-rd-fix-q]');
+            var picked = [];
+            if (qBox) qBox.querySelectorAll('input[data-rd-fix-recv]:checked').forEach(function (cb) {
+              picked.push(cb.getAttribute('data-rd-fix-recv'));
+            });
+            fixChoices[fixBtn.getAttribute('data-rd-fix-year') + '|' + rotName] =
+              { option: isLower ? 'lower' : 'widen', receivers: picked };
+            runPreview();
             return;
           }
           var b = ev.target.closest ? ev.target.closest('button[data-rd-extra-rot]') : null;

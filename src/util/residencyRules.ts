@@ -873,6 +873,275 @@ export function assignStaggered(
   return { failedRotation: rot, suggested: (capacities[rot] ?? 1) + 1 };
 }
 
+/**
+ * Flexible cohort solver (Deepika, 2026-12-29: "i need it build
+ * schedule with some flexibility with the rules i give").
+ *
+ * Per-resident weeks may vary inside her min–max range to fit
+ * residents/week: weeks move from an over-capacity rotation (never
+ * below its minimum) to rotations with room (never above their
+ * maximum, their residents/week, or an ACGME hard cap). Minimums
+ * are preferred — only the weeks above a minimum move.
+ *
+ * When the range itself cannot fit (e.g. Day Ward 12/12 for 17
+ * residents at 2/week: 204 weeks, 104 slots), Preview asks — she
+ * chooses, in Preview only, never auto-changed in her saved rules:
+ *   A. raise residents/week to the suggested feasible number;
+ *   B. keep residents/week, lower that rotation to
+ *      floor(cap × 52 / residents) weeks each, freed weeks (plus
+ *      any extra week) go to rotation(s) SHE picks;
+ *   C. widen the range (lower the minimum to that same floor,
+ *      keep the maximum) so weeks vary inside it, freed weeks go
+ *      to rotation(s) she picks.
+ * A pick that cannot hold the freed weeks (capacity or ACGME)
+ * stays a question with the short math — Fill stays disabled.
+ */
+export interface FlexJob {
+  key: string;
+  /** Adjustable weeks per rotation (excl. locked and clinic). */
+  counts: Record<string, number>;
+  lockedCounts: Record<string, number>;
+  mins: Record<string, number>;
+  maxes: Record<string, number>;
+  /** ACGME hard maximum per rotation for this resident (Infinity = none). */
+  hardMax: Record<string, number>;
+  /** Extra weeks still needing her choice (clinic weeks differ). */
+  pendingExtra: number;
+}
+export interface FlexFixChoice {
+  option: 'raise' | 'lower' | 'widen';
+  /** Raise: residents/week to use for this Preview only. */
+  capacity?: number;
+  /** Lower/widen: rotation(s) she picked to receive freed weeks. */
+  receivers?: string[];
+}
+export interface FlexQuestion {
+  rotation: string;
+  current: number;
+  suggested: number;
+  residents: number;
+  weeksEach: number;
+  demand: number;
+  slots: number;
+  lowerTo: number;
+  widenMin: number;
+  widenMax: number;
+  freedWeeks: number;
+  receivers: { rotation: string; capacity: number; room: number; disabled: boolean; reason?: string }[];
+  error?: string;
+}
+export interface FlexApplied {
+  rotation: string;
+  option: 'raise' | 'lower' | 'widen';
+  capacity?: number;
+  lowerTo?: number;
+  receivers?: string[];
+  freedWeeks?: number;
+}
+
+export function flexibleCohort(
+  jobs: FlexJob[],
+  capacities: Record<string, number>,
+  receiverPool: string[],
+  choices: Record<string, FlexFixChoice>,
+): {
+  counts: Map<string, Record<string, number>>;
+  pendingExtra: Map<string, number>;
+  capacities: Record<string, number>;
+  questions: FlexQuestion[];
+  applied: FlexApplied[];
+  rebalanced: number;
+} {
+  const counts = new Map(jobs.map((j) => [j.key, { ...j.counts }]));
+  const pending = new Map(jobs.map((j) => [j.key, j.pendingExtra]));
+  const caps = { ...capacities };
+  const applied: FlexApplied[] = [];
+  const questions: FlexQuestion[] = [];
+  let rebalanced = 0;
+  const rotations = [...new Set(jobs.flatMap((j) => Object.keys(j.counts)))];
+  const totalOf = (j: FlexJob, rot: string): number =>
+    (counts.get(j.key)![rot] || 0) + (j.lockedCounts[rot] || 0);
+  const demandOf = (rot: string): number => jobs.reduce((s, j) => s + totalOf(j, rot), 0);
+  const capOf = (rot: string): number => caps[rot] ?? jobs.length;
+  const hardOf = (j: FlexJob, rot: string): number => j.hardMax[rot] ?? Infinity;
+
+  // 1) Flexibility inside her ranges first: move weeks above a
+  // minimum off an over-capacity rotation into room elsewhere.
+  for (const rot of rotations) {
+    let guard = 0;
+    while (demandOf(rot) > capOf(rot) * 52 && guard++ < 10000) {
+      // Donor: resident furthest above the minimum, spread evenly.
+      const donors = jobs
+        .filter((j) => totalOf(j, rot) > (j.mins[rot] ?? 0) && (counts.get(j.key)![rot] || 0) > 0)
+        .sort((a, b) => totalOf(b, rot) - totalOf(a, rot) || a.key.localeCompare(b.key));
+      if (!donors.length) break;
+      let moved = false;
+      for (const donor of donors) {
+        // Receiver: most room (max, residents/week, ACGME), least filled.
+        const receivers = rotations
+          .filter((r) => r !== rot && receiverPool.includes(r))
+          .map((r) => ({
+            r,
+            room: Math.min(
+              (donor.maxes[r] ?? 52) - totalOf(donor, r),
+              capOf(r) * 52 - demandOf(r),
+              hardOf(donor, r) - totalOf(donor, r),
+            ),
+            fill: demandOf(r) / Math.max(1, capOf(r) * 52),
+          }))
+          .filter((x) => x.room > 0)
+          .sort((a, b) => a.fill - b.fill || b.room - a.room || a.r.localeCompare(b.r));
+        if (!receivers.length) continue;
+        const recv = receivers[0].r;
+        counts.get(donor.key)![rot]--;
+        counts.get(donor.key)![recv] = (counts.get(donor.key)![recv] || 0) + 1;
+        rebalanced++;
+        moved = true;
+        break;
+      }
+      if (!moved) break;
+    }
+  }
+
+  // 2) Range cannot fit: her choice in Preview (A / B / C).
+  for (const rot of rotations) {
+    const demand = demandOf(rot);
+    const cap = capOf(rot);
+    if (demand <= cap * 52) continue;
+    const n = jobs.length;
+    const lowerTo = Math.floor((cap * 52) / n);
+    const weeksEach = Math.max(...jobs.map((j) => totalOf(j, rot)), 0);
+    const widenMax = Math.max(...jobs.map((j) => j.maxes[rot] ?? weeksEach), weeksEach);
+    const freedIfLower = jobs.reduce((s, j) => s + Math.max(0, totalOf(j, rot) - lowerTo), 0)
+      + jobs.reduce((s, j) => s + (pending.get(j.key) || 0), 0);
+    const receiverOptions = receiverPool
+      .filter((r) => r !== rot)
+      .map((r) => {
+        const capRoom = capOf(r) * 52 - demandOf(r);
+        const hardRoom = jobs.reduce((s, j) => s + Math.max(0, Math.min(hardOf(j, r), 52) - totalOf(j, r)), 0);
+        const room = Math.max(0, Math.min(capRoom, hardRoom));
+        const acgme = acgmePerYearCap(r);
+        const reason = room <= 0
+          ? (acgme !== null && hardRoom <= 0 ? `ACGME max ${acgme}/year` : 'no room at residents/week')
+          : undefined;
+        return { rotation: r, capacity: capOf(r), room, disabled: room <= 0, reason };
+      });
+    const question: FlexQuestion = {
+      rotation: rot, current: cap, suggested: suggestedCapacity(demand),
+      residents: n, weeksEach, demand, slots: cap * 52,
+      lowerTo, widenMin: lowerTo, widenMax, freedWeeks: freedIfLower,
+      receivers: receiverOptions,
+    };
+    const choice = choices[rot]
+      || Object.entries(choices).find(([k]) => k.toLowerCase() === rot.toLowerCase())?.[1];
+    if (!choice) { questions.push(question); continue; }
+    if (choice.option === 'raise') {
+      const want = Math.floor(Number(choice.capacity) || question.suggested);
+      if (!Number.isInteger(want) || want < Math.ceil(demand / 52) || want > 200) {
+        question.error = `${rot} needs at least ${Math.ceil(demand / 52)} residents/week to fit ${demand} weeks.`;
+        questions.push(question);
+        continue;
+      }
+      caps[rot] = want;
+      applied.push({ rotation: rot, option: 'raise', capacity: want });
+      continue;
+    }
+    // Lower (B) / widen (C): freed weeks go where she picked.
+    const picked = [...new Set((choice.receivers || []).map(String))];
+    const pickedOpts = picked.map((r) => receiverOptions.find((o) => o.rotation.toLowerCase() === r.toLowerCase()));
+    if (!picked.length || pickedOpts.some((o) => !o || o.disabled)) {
+      question.error = !picked.length
+        ? 'Pick where the freed weeks go.'
+        : 'A picked rotation has no room — pick another.';
+      questions.push(question);
+      continue;
+    }
+    const receivers = pickedOpts.map((o) => o!.rotation);
+    // New donor weeks per resident.
+    const donorNew = new Map<string, number>();
+    if (choice.option === 'lower') {
+      for (const j of jobs) donorNew.set(j.key, Math.min(totalOf(j, rot), lowerTo));
+    } else {
+      // Widen: use every slot, as evenly as possible inside
+      // [lowerTo, max] — weeks vary, nobody is singled out.
+      const target = Math.min(demand, cap * 52);
+      const base = Math.floor(target / n);
+      let remainder = target - base * n;
+      const ordered = [...jobs].sort((a, b) => a.key.localeCompare(b.key));
+      for (const j of ordered) {
+        let v = base + (remainder > 0 ? 1 : 0);
+        if (remainder > 0) remainder--;
+        v = Math.max(lowerTo, Math.min(j.maxes[rot] ?? v, v));
+        donorNew.set(j.key, Math.min(totalOf(j, rot), v));
+      }
+    }
+    if (jobs.some((j) => (j.lockedCounts[rot] || 0) > (donorNew.get(j.key) || 0))) {
+      question.error = `${rot} weeks already filled cannot be lowered — raise residents/week instead.`;
+      questions.push(question);
+      continue;
+    }
+    const need = jobs.map((j) => ({
+      j,
+      weeks: Math.max(0, totalOf(j, rot) - (donorNew.get(j.key) || 0)) + (pending.get(j.key) || 0),
+    }));
+    const needTotal = need.reduce((s, x) => s + x.weeks, 0);
+    const roomTotal = pickedOpts.reduce((s, o) => s + o!.room, 0);
+    if (roomTotal < needTotal) {
+      question.error = `${receivers.join(', ')} can take ${roomTotal} of ${needTotal} freed weeks. Pick more rotations, or raise residents/week.`;
+      questions.push(question);
+      continue;
+    }
+    // Allocate: receiver totals in proportion to their room, then
+    // per resident round-robin so counts stay even. Capacity and
+    // ACGME hard caps bind every single week placed.
+    const roomLeft = new Map(receivers.map((r) => [r, receiverOptions.find((o) => o.rotation === r)!.room]));
+    const added = new Map<string, Record<string, number>>(jobs.map((j) => [j.key, {}]));
+    const needLeft = new Map(need.map((x) => [x.j.key, x.weeks]));
+    let guard = 0;
+    while ([...needLeft.values()].some((v) => v > 0) && guard++ < 100000) {
+      // Resident with most weeks still to place.
+      const target = [...need].filter((x) => (needLeft.get(x.j.key) || 0) > 0)
+        .sort((a, b) => (needLeft.get(b.j.key) || 0) - (needLeft.get(a.j.key) || 0)
+          || a.j.key.localeCompare(b.j.key))[0];
+      if (!target) break;
+      const j = target.j;
+      const options = receivers
+        .filter((r) => (roomLeft.get(r) || 0) > 0
+          && totalOf(j, r) + (added.get(j.key)![r] || 0) < hardOf(j, r))
+        .sort((a, b) => {
+          // Least-added for this resident first, then most room.
+          const byAdded = (added.get(j.key)![a] || 0) - (added.get(j.key)![b] || 0);
+          if (byAdded) return byAdded;
+          const roomA = receiverOptions.find((o) => o.rotation === a)!.room;
+          const roomB = receiverOptions.find((o) => o.rotation === b)!.room;
+          return (roomLeft.get(b)! / Math.max(1, roomB)) - (roomLeft.get(a)! / Math.max(1, roomA))
+            || a.localeCompare(b);
+        });
+      if (!options.length) break;
+      const recv = options[0];
+      added.get(j.key)![recv] = (added.get(j.key)![recv] || 0) + 1;
+      roomLeft.set(recv, roomLeft.get(recv)! - 1);
+      needLeft.set(j.key, needLeft.get(j.key)! - 1);
+    }
+    if ([...needLeft.values()].some((v) => v > 0)) {
+      question.error = `The picked rotations cannot hold all ${needTotal} freed weeks inside residents/week and ACGME caps. Pick more rotations.`;
+      questions.push(question);
+      continue;
+    }
+    for (const j of jobs) {
+      const c = counts.get(j.key)!;
+      c[rot] = (donorNew.get(j.key) || 0) - (j.lockedCounts[rot] || 0);
+      for (const [r, w] of Object.entries(added.get(j.key)!)) c[r] = (c[r] || 0) + w;
+      pending.set(j.key, 0);
+    }
+    applied.push({
+      rotation: rot, option: choice.option, lowerTo,
+      receivers, freedWeeks: needTotal,
+    });
+  }
+  return { counts, pendingExtra: pending, capacities: caps, questions, applied, rebalanced };
+}
+
 /** Load a company's saved rules (shared by the rules box, autofill, and the AI planner). */
 export async function loadProgramRules(companyId: string): Promise<SavedRules> {
   const { rows } = await query(
